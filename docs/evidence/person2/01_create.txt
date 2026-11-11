@@ -1,0 +1,10 @@
+> <createtracker sample.bin 10 a_test_file 781e5e245d69b566979b86e28d23f2c7 127.0.0.1 40001>
+<createtracker succ>
+
+Saved sample.bin.track:
+Filename: sample.bin
+Filesize: 10
+Description: a test file
+MD5: 781e5e245d69b566979b86e28d23f2c7
+#list of peers follows next
+127.0.0.1:40001:0:10:1794440053

@@ -7,4 +7,6 @@ docs/qa_report/
 *.tmp
 .DS_Store
 __pycache__/
+tracker/build/
+tracker/libtracker.a
 

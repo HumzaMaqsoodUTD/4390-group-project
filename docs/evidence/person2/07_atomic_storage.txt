@@ -1,0 +1,38 @@
+250  /* Publish only complete, fsynced files. linkat makes CREATE no-clobber;
+251   * renameat replaces UPDATE atomically. Both run under the store mutex. */
+252  static int writeTrackerFile(tracker_store_t *store, const char *name,
+253                               const metadata_t *metadata, int create) {
+254      buffer_t body = {0};
+255      char temporary[96];
+256      int fd = -1, result = -1;
+257      size_t written = 0;
+258      if (serialize(metadata, &body) != 0) goto done;
+259      (void)snprintf(temporary, sizeof(temporary), ".tracker-%ld-%lu.tmp",
+260                     (long)getpid(), ++store->temporary_id);
+261      fd = openat(store->directory_fd, temporary,
+262                   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+263      if (fd < 0) goto done;
+264      while (written < body.length) {
+265          ssize_t count = write(fd, body.data + written, body.length - written);
+266          if (count < 0 && errno == EINTR) continue;
+267          if (count <= 0) goto cleanup;
+268          written += (size_t)count;
+269      }
+270      if (fsync(fd) != 0) goto cleanup;
+271      if (close(fd) != 0) { fd = -1; goto cleanup; }
+272      fd = -1;
+273      if (create) {
+274          if (linkat(store->directory_fd, temporary, store->directory_fd, name, 0) == 0)
+275              result = 0;
+276          else if (errno == EEXIST) result = 1;
+277      } else if (renameat(store->directory_fd, temporary, store->directory_fd, name) == 0) {
+278          result = 0;
+279      }
+280  cleanup:
+281      if (fd >= 0) close(fd);
+282      (void)unlinkat(store->directory_fd, temporary, 0);
+283  done:
+284      free(body.data);
+285      return result;
+286  }
+287  

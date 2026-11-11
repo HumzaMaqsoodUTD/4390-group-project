@@ -1,6 +1,8 @@
 # CS 4390 P2P Project
 
-This repository currently contains the Person 3 midterm contribution: the peer command-line interface, tracker client, verified tracker metadata cache, threaded peer upload listener, example configurations, and isolated integration tests. The tracker server and parallel downloader remain teammate-owned integration work.
+This repository contains Person 2's tracker command and metadata module plus Person 3's peer command-line interface, tracker client, verified tracker metadata cache, threaded upload listener, example configurations, and tests. The tracker listener/worker server and parallel downloader remain teammate-owned integration work.
+
+Person 2's four handlers build as a thread-safe C library. See [tracker/README.md](tracker/README.md) for the API, exact replies, storage behavior, tests, and the integration handoff for Person 1. No production tracker server is present yet.
 
 Build and test on Linux:
 

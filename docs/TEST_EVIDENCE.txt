@@ -1,0 +1,39 @@
+PERSON 3 MIDTERM TEST EVIDENCE
+Observed 2026-11-10 in Ubuntu under WSL
+Command: make clean all test
+
+BUILD
+cc -Iinclude -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Werror -pthread ...
+cc ... peer_main.o peer_config.o peer_utils.o tracker_client.o upload_server.o -o peer -pthread
+
+RESULTS
+PASS build/runtime: peer process started and stopped cleanly
+PASS tracker commands: createtracker, updatetracker, REQ LIST, GET
+PASS tracker cache: valid metadata cached; tampered MD5 rejected
+PASS upload concurrency: 4 simultaneous binary chunk requests
+PASS upload boundaries: 1 and 1024 accepted; 1025 rejected
+PASS upload validation: range, traversal, malformed, abrupt disconnect
+NOTE environment: one Linux host using loopback mock tracker
+
+OBSERVED PROTOCOL OUTPUT
+upload served client=127.0.0.1 file=sample.bin range=[0,1) bytes=1
+upload served client=127.0.0.1 file=sample.bin range=[0,1024) bytes=1024
+upload served client=127.0.0.1 file=sample.bin range=[0,512) bytes=512
+upload served client=127.0.0.1 file=sample.bin range=[512,1024) bytes=512
+upload served client=127.0.0.1 file=sample.bin range=[1024,1536) bytes=512
+upload served client=127.0.0.1 file=sample.bin range=[1536,2048) bytes=512
+createtracker reply: <createtracker succ>
+updatetracker reply: <updatetracker sample.bin succ>
+<REP LIST 1>
+<1 sample.bin 2048 1576a94d6cb334dd126cb1c27f19e0f2>
+<REP LIST END>
+cached verified tracker metadata: cache/sample.track (139 bytes)
+GET failed: tracker metadata MD5 mismatch: expected 00000000000000000000000000000000,
+got 8199e9409faa52fada7d1d91bf10bc0e
+peer stopped cleanly
+
+SANITIZER RERUN
+PASS same integration suite with -fsanitize=address,undefined
+
+This is real single-host mock-tracker evidence. Team tracker, two physical machines,
+firewall reachability, full-file transfer, and cross-machine MD5 remain NOT TESTED.

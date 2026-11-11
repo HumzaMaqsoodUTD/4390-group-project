@@ -1,0 +1,10 @@
+peer/peer
+peer/*.o
+peer/src/*.o
+peer/tests/tmp/
+docs/qa_report/
+*.log
+*.tmp
+.DS_Store
+__pycache__/
+

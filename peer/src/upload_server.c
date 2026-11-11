@@ -118,7 +118,7 @@ done:
 
 static void *accept_loop(void *opaque) {
     upload_server_t *server = opaque;
-    while (!server->stopping) {
+    while (!atomic_load(&server->stopping)) {
         struct sockaddr_in client_address;
         socklen_t client_length = sizeof(client_address);
         int client_fd = accept(server->listener_fd, (struct sockaddr *)&client_address,
@@ -129,7 +129,7 @@ static void *accept_loop(void *opaque) {
             if (errno == EINTR) {
                 continue;
             }
-            if (server->stopping || errno == EBADF || errno == EINVAL) {
+            if (atomic_load(&server->stopping) || errno == EBADF || errno == EINVAL) {
                 break;
             }
             perror("upload accept");
@@ -168,6 +168,7 @@ int upload_server_start(upload_server_t *server, uint16_t port,
     struct sockaddr_in address;
     int enabled = 1;
     memset(server, 0, sizeof(*server));
+    atomic_init(&server->stopping, 0);
     server->listener_fd = -1;
     if (strlen(shared_dir) >= sizeof(server->shared_dir)) {
         snprintf(error, error_size, "shared directory path is too long");
@@ -216,11 +217,11 @@ void upload_server_stop(upload_server_t *server) {
     if (server->listener_fd < 0) {
         return;
     }
-    server->stopping = 1;
+    atomic_store(&server->stopping, 1);
     shutdown(server->listener_fd, SHUT_RDWR);
     close(server->listener_fd);
-    server->listener_fd = -1;
     pthread_join(server->thread, NULL);
+    server->listener_fd = -1;
     for (i = 0; i < MAX_UPLOAD_WORKERS; i++) {
         while (sem_wait(&server->worker_slots) != 0 && errno == EINTR) {
         }

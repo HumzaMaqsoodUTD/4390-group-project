@@ -2,6 +2,7 @@ peer/peer
 peer/*.o
 peer/src/*.o
 peer/tests/tmp/
+peer/tests/download_callback_test
 docs/qa_report/
 *.log
 *.tmp

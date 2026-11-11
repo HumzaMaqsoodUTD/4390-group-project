@@ -18,5 +18,5 @@ cd peer
 
 Before a cross-machine demo, replace `127.0.0.1` in each `clientThreadConfig.cfg` with the reachable tracker address, create the configured `shared` directory, and allow the peer listener ports through the host firewall.
 
-In the receiving peer, run `download filename.track` to retrieve current tracker metadata and download the named file. See [peer/README.md](peer/README.md) for metadata assumptions, file verification, and integration details.
+In the receiving peer, run `GET filename.track` to retrieve tracker metadata and download the named file. See [peer/README.md](peer/README.md) for metadata assumptions, file verification, and integration details.
 

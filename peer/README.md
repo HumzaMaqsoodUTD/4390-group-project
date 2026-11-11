@@ -22,21 +22,20 @@ seed filename description_token
 quit
 ```
 
-The CLI adds the required angle brackets and newline to tracker commands. It also accepts commands already enclosed in angle brackets. `seed` is a convenience command that computes the file size and MD5, discovers the routed local IPv4 address from a tracker connection, and sends `createtracker` for a complete local file. `download` fetches and verifies current tracker metadata before it starts the transfer.
+The CLI adds the required angle brackets and newline to tracker commands. It also accepts commands already enclosed in angle brackets. `seed` is a convenience command that computes the file size and MD5, discovers the routed local IPv4 address from a tracker connection, and sends `createtracker` for a complete local file. `GET` verifies and caches tracker metadata and then starts the transfer; `download` is an equivalent convenience command.
 
 ## Downloading
 
-The downloader uses up to eight workers. It divides the available ranges into requests of at most 1,024 bytes, selects peers that advertise each range, retries failed transfers, and assembles the received bytes. It checks the final size and MD5 before publishing the file in the shared directory. Existing destination files are never overwritten. Downloads are staged in `shared/.downloads`, which the upload listener and periodic updater do not expose as a shared file. After a successful nonempty download, the peer sends a full-range tracker update; the periodic updater will also advertise the completed file.
+The downloader uses up to eight workers. It divides the available ranges into requests of at most 1,024 bytes, tries the freshest eligible peer for each range first, falls back to older eligible peers, and assembles the received bytes. It checks the final size and MD5 before publishing the file in the shared directory and removing the cached tracker. Existing destination files are never overwritten. Downloads are staged in `shared/.downloads`, which the upload listener and periodic updater do not expose as a shared file. After a successful nonempty download, the peer sends a full-range tracker update; the periodic updater will also advertise the completed file.
 
 For example, after the seed has registered `sample.bin`, run:
 
 ```text
 REQ LIST
 GET sample.bin.track
-download sample.bin.track
 ```
 
-The downloader currently expects the verified tracker body to contain `Filename:`, `Filesize:`, and `MD5:` lines, an optional `Description:` line, and peer entries in the form `IPv4:port:start:end:timestamp`. Ranges are `[start, end)` and timestamps are Unix seconds. A peer entry is fresh for twice the configured update interval, with up to five minutes of future clock skew allowed. These metadata and expiry conventions need confirmation against the team's tracker implementation. Each download fetches metadata once at the start; it does not refresh the peer list during a transfer.
+The downloader currently expects the verified tracker body to contain `Filename:`, `Filesize:`, and `MD5:` lines, an optional `Description:` line, and peer entries in the form `IPv4:port:start:end:timestamp`. Ranges are `[start, end)` and timestamps are Unix seconds. A peer entry is fresh for twice the configured update interval, with up to five minutes of future clock skew allowed. These metadata and expiry conventions need confirmation against the team's tracker implementation. When eligible peers fail or expire, the downloader refreshes verified tracker metadata and retains completed ranges in memory. It rejects a refreshed filename, size, or MD5 that differs from the original and stops after a refresh makes no progress.
 
 The `download_file` interface in `include/downloader.h` accepts an optional segment-completion callback. Calls are serialized and can arrive in any order. Each callback receives the staging file descriptor and the newly written `[start, end)` range, allowing the recovery module to copy bytes or record progress. The descriptor is valid during the callback; returning a nonzero value aborts the transfer. These ranges are received data, not individually checksum-verified segments, so they must not be advertised as verified. The current downloader removes its staging file on failure and does not yet resume downloads; Person 5's recovery module must coordinate its own persisted bytes and missing-range interface before enabling resume or partial sharing.
 
@@ -52,7 +51,7 @@ Three collision-free local examples are under `configs/peer1`, `configs/peer2`, 
 make -C peer clean all test
 ```
 
-The tests use a threaded mock tracker. They cover the tracker commands and cache, upload validation, a complete download from the real peer upload server, concurrent downloads from multiple range-limited sources, stale peers, short responses and retries, checksum rejection, safe staging, overwrite protection, empty files, and the segment callback.
+The tests use a threaded mock tracker. They cover tracker commands, automatic downloads after `GET`, cache cleanup, upload validation, a complete download from the real peer upload server, newest-peer selection and fallback, refreshed metadata during long transfers, checksum rejection, safe staging, overwrite protection, empty files, and the segment callback.
 
 For a manual chunk request from another host:
 
@@ -64,10 +63,9 @@ python3 peer/tests/smoke_peer_upload.py PEER_IP PEER_PORT sample.bin 0 1024 --ou
 
 1. Machine A starts the team tracker and a seed peer with a real file in its configured shared directory.
 2. In the seed peer CLI, run `seed sample.bin demo_file`, then manually run the exact `updatetracker` form.
-3. Machine B starts a peer and runs `REQ LIST`, then `GET sample.bin.track`.
-4. Machine B runs `download sample.bin.track` to fetch and verify the complete file.
-5. Compare `md5sum` output on both machines.
-6. Start two smoke clients at once to show concurrent worker threads.
+3. Machine B starts a peer and runs `REQ LIST`, then `GET sample.bin.track` to fetch and verify the complete file.
+4. Compare `md5sum` output on both machines.
+5. Start two smoke clients at once to show concurrent worker threads.
 
 The current automated evidence is single-host loopback testing. Do not mark the two-machine steps passed until the team performs and captures them.
 

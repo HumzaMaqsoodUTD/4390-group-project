@@ -145,6 +145,7 @@ def run(binary: str) -> None:
             tracker.server_close()
             tracker_thread.join(timeout=5)
 
+        assert process.returncode == 0, output
         required_output = [
             "<createtracker succ>",
             "<updatetracker sample.bin succ>",

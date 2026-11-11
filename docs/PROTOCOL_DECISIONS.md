@@ -22,5 +22,5 @@ If the team selects a different framing or inclusive end offset, update `peer/in
 
 ## Tracker metadata used by the downloader
 
-The downloader expects `Filename:`, `Filesize:`, and `MD5:` fields, an optional `Description:` field, and peer lines formatted as `IPv4:port:start:end:timestamp`. It treats the range end as exclusive and the timestamp as Unix seconds. A peer is eligible for twice the peer's configured update interval, with up to five minutes of future clock skew. The actual tracker format and expiry policy still require agreement with Persons 1 and 2.
+The downloader expects `Filename:`, `Filesize:`, and `MD5:` fields, an optional `Description:` field, and peer lines formatted as `IPv4:port:start:end:timestamp`. It treats the range end as exclusive and the timestamp as Unix seconds. A peer is eligible for twice the peer's configured update interval, with up to five minutes of future clock skew. The newest eligible peer is tried first; if all candidates fail or expire, the downloader refreshes the verified metadata and retains completed ranges in memory. The actual tracker format and expiry policy still require agreement with Persons 1 and 2.
 

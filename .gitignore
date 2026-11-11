@@ -8,3 +8,6 @@ docs/qa_report/
 .DS_Store
 __pycache__/
 
+/tracker/tracker
+/tracker/tests/tracker_network_test
+/tracker/torrents/

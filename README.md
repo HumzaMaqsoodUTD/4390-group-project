@@ -1,6 +1,6 @@
 # CS 4390 P2P Project
 
-This repository currently contains the Person 3 midterm contribution: the peer command-line interface, tracker client, verified tracker metadata cache, threaded peer upload listener, example configurations, and isolated integration tests. The tracker server and parallel downloader remain teammate-owned integration work.
+The peer includes a command-line interface, tracker client, verified metadata cache, and threaded upload listener. The tracker includes the Person 1 TCP server and dispatches the four tracker commands to a handler interface. Person 2’s metadata handlers and the parallel downloader remain to be integrated.
 
 Build and test on Linux:
 
@@ -8,6 +8,16 @@ Build and test on Linux:
 make
 make test
 ```
+
+Start the tracker from its directory so it can read `sconfig`. Its example
+port, 39000, matches the peer configs.
+
+```sh
+(cd tracker && ./tracker)
+```
+
+The default build uses development handlers that reply with `DEV-STUB`.
+See [the tracker README](tracker/README.md) for the handler interface and TCP tests.
 
 Run a peer with one of the three example configuration directories:
 

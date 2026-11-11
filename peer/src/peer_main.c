@@ -1,4 +1,5 @@
 #include "peer_config.h"
+#include "downloader.h"
 #include "peer_utils.h"
 #include "tracker_client.h"
 #include "upload_server.h"
@@ -156,6 +157,7 @@ static void print_help(void) {
     puts("  updatetracker filename start_bytes end_bytes ip-address port-number");
     puts("  REQ LIST");
     puts("  GET filename.track");
+    puts("  download filename.track");
     puts("  seed filename description_token   (computes size, MD5, IP, and port)");
     puts("  quit");
     puts("Angle brackets are accepted; the peer always sends the required framed form.");
@@ -262,6 +264,17 @@ static void cli_loop(const peer_config_t *config) {
             char error[512];
             if (tracker_get_and_cache(config, command + 4, error, sizeof(error)) != 0) {
                 fprintf(stderr, "GET failed: %s\n", error);
+            }
+        } else if (strncmp(command, "download ", 9) == 0) {
+            char error[512];
+            download_result_t result;
+            if (download_file(config, command + 9, NULL, NULL, &result,
+                              error, sizeof(error)) != 0) {
+                fprintf(stderr, "download failed: %s\n", error);
+            } else if (result.size > 0 &&
+                       send_update_for_file(config, result.filename, result.size,
+                                            "completed") != 0) {
+                fprintf(stderr, "download completed; tracker update will be retried periodically\n");
             }
         } else if (strncmp(command, "createtracker ", 14) == 0 ||
                    strncmp(command, "updatetracker ", 14) == 0) {

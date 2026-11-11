@@ -1,8 +1,8 @@
 # CS 4390 P2P Project
 
-This repository contains Person 2's tracker command and metadata module plus Person 3's peer command-line interface, tracker client, verified tracker metadata cache, threaded upload listener, example configurations, and tests. The tracker listener/worker server and parallel downloader remain teammate-owned integration work.
+This repository contains the threaded tracker server, persistent tracker command handlers, peer command-line interface, verified metadata cache, threaded upload listener, and parallel downloader. Persistent download recovery remains teammate-owned work.
 
-Person 2's four handlers build as a thread-safe C library. See [tracker/README.md](tracker/README.md) for the API, exact replies, storage behavior, tests, and the integration handoff for Person 1. No production tracker server is present yet.
+See [tracker/README.md](tracker/README.md) for the shared store, wire replies, and server configuration.
 
 Build and test on Linux:
 
@@ -19,4 +19,6 @@ cd peer
 ```
 
 Before a cross-machine demo, replace `127.0.0.1` in each `clientThreadConfig.cfg` with the reachable tracker address, create the configured `shared` directory, and allow the peer listener ports through the host firewall.
+
+In the receiving peer, run `GET filename.track` to retrieve tracker metadata and download the named file. See [peer/README.md](peer/README.md) for metadata assumptions, file verification, and integration details.
 

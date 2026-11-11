@@ -8,13 +8,13 @@ For tracker GET, the peer calculates MD5 over every byte after `<REP GET BEGIN>\
 
 ## Person 2 tracker module
 
-`tracker/include/tracker_handlers.h` supplies the dispatcher and all four named handlers. The module uses exclusive end offsets and returns the assignment's CREATE/UPDATE replies and LIST/GET success frames. Storage and peer-client compatibility are tested through local socket pairs; the test TCP fixture remains blocked in the current environment by listener-binding permissions. Person 1's production server is not yet present.
+`tracker/include/tracker_handlers.h` supplies the shared store, dispatcher, and all four named handlers. Workers submit one full newline-terminated frame. The module returns an allocated reply snapshot after releasing its internal lock; the worker sends it and closes the connection. No additional metadata lock is needed around dispatch or socket writes.
 
-LIST/GET errors are unspecified in the assignment; the module uses `<REP LIST fail>\n` and `<REP GET fail>\n`. Unknown/malformed frames use `<unknown fail>\n`. These extensions need Person 1 agreement. Peer expiry defaults to a common 900-second interval, configurable at store creation, because the wire protocol contains no per-peer interval. Each IP/port/range tuple refreshes independently; different ranges coexist. See `tracker/README.md` for full integration and storage rules.
+LIST/GET errors are unspecified in the assignment; the module uses `<REP LIST fail>\n` and `<REP GET fail>\n`. Unknown commands use `<unknown fail>\n`; malformed transport frames may receive `<fail>\n`. Peer expiry defaults to a common 900-second interval because the wire protocol contains no per-peer interval. Each IP/port/range tuple refreshes independently; different ranges coexist. See `tracker/README.md` for storage rules.
 
-## Proposed peer chunk protocol version 1
+## Peer chunk protocol version 1
 
-This is not fully specified by the course PDF and requires Person 4 approval.
+The upload server and downloader both use this framing. The team should confirm it for integration.
 
 ```text
 Request: <GET filename start end>\n
@@ -24,5 +24,9 @@ Failure: <GET invalid>\n
 
 Ranges use `[start, end)`. `end - start` must be 1 through 1,024 bytes. Filenames are safe basenames only; separators, `.` and `..`, symlinks, non-regular files, missing files, overflow, and ranges beyond the current file size are rejected. Binary payloads are length-framed and never parsed as text.
 
-If Person 4 selects a different framing or inclusive end offset, update `peer/include/peer_protocol.h`, the upload server, the smoke client, and the integration test together.
+If the team selects a different framing or inclusive end offset, update `peer/include/peer_protocol.h`, the upload server, downloader, smoke client, and integration tests together.
+
+## Tracker metadata used by the downloader
+
+The downloader expects `Filename:`, `Filesize:`, and `MD5:` fields, an optional `Description:` field, and peer lines formatted as `IPv4:port:start:end:timestamp`. It treats the range end as exclusive and the timestamp as Unix seconds. A peer is eligible for twice the peer's configured update interval, with up to five minutes of future clock skew. The newest eligible peer is tried first; if all candidates fail or expire, the downloader refreshes the verified metadata and retains completed ranges in memory. The actual tracker format and expiry policy still require agreement with Persons 1 and 2.
 

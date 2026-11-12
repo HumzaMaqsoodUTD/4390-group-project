@@ -1,0 +1,24 @@
+524  int tracker_dispatch(tracker_store_t *store, const char *request, size_t length,
+525                       char **reply, size_t *reply_length) {
+526      return execute(store, request, length, NULL, reply, reply_length);
+527  }
+528  
+529  int handleCreateTracker(tracker_store_t *store, const char *request, size_t length,
+530                          char **reply, size_t *reply_length) {
+531      return execute(store, request, length, "createtracker", reply, reply_length);
+532  }
+533  
+534  int handleUpdateTracker(tracker_store_t *store, const char *request, size_t length,
+535                          char **reply, size_t *reply_length) {
+536      return execute(store, request, length, "updatetracker", reply, reply_length);
+537  }
+538  
+539  int handleList(tracker_store_t *store, const char *request, size_t length,
+540                 char **reply, size_t *reply_length) {
+541      return execute(store, request, length, "REQ", reply, reply_length);
+542  }
+543  
+544  int handleGetTracker(tracker_store_t *store, const char *request, size_t length,
+545                       char **reply, size_t *reply_length) {
+546      return execute(store, request, length, "GET", reply, reply_length);
+547  }

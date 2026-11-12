@@ -1,0 +1,22 @@
+501          if (count == 9) { valid = 0; break; }
+502          tokens[count++] = token;
+503      }
+504      if (count == 0 || (expected != NULL && strcmp(tokens[0], expected) != 0)) valid = 0;
+505      result = pthread_mutex_lock(&store->mutex);
+506      if (result != 0) return -1;
+507      if (count > 0 && strcmp(tokens[0], "createtracker") == 0) {
+508          result = valid ? create_tracker(store, tokens, count, &output) :
+509                           appendf(&output, "<createtracker fail>\n");
+510      } else if (count > 0 && strcmp(tokens[0], "updatetracker") == 0) {
+511          result = update_tracker(store, tokens, valid ? count : 0, &output);
+512      } else if (count > 0 && strcmp(tokens[0], "REQ") == 0) {
+513          result = valid && count == 2 && strcmp(tokens[1], "LIST") == 0 ?
+514                   list_trackers(store, &output) : appendf(&output, "<REP LIST fail>\n");
+515      } else if (count > 0 && strcmp(tokens[0], "GET") == 0) {
+516          result = get_tracker(store, tokens, valid ? count : 0, &output);
+517      } else result = appendf(&output, "<unknown fail>\n");
+518      (void)pthread_mutex_unlock(&store->mutex);
+519      if (result != 0) { free(output.data); return -1; }
+520      *reply = output.data; *reply_length = output.length;
+521      return 0;
+522  }

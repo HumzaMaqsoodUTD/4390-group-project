@@ -1,0 +1,6 @@
+<REP LIST 1>
+<1 sample.bin 10 781e5e245d69b566979b86e28d23f2c7>
+<REP LIST END>
+cached verified tracker metadata: [temporary cache]/sample.bin.track (188 bytes)
+
+Cached bytes match stored .track file: PASS

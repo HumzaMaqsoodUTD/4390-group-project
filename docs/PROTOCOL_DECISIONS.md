@@ -2,9 +2,15 @@
 
 ## Tracker connection lifecycle
 
-The peer opens one TCP connection per tracker command, sends one newline-terminated frame, half-closes its write side, reads until the tracker closes, and applies a five-second socket timeout. Persons 1 and 2 should confirm that every handler closes after its complete reply.
+The peer opens one TCP connection per tracker command, sends one newline-terminated frame, half-closes its write side, reads until the tracker closes, and applies a five-second socket timeout. Person 2's handlers return a complete reply buffer without accessing the socket. Person 1's worker must send that complete reply and close the connection.
 
 For tracker GET, the peer calculates MD5 over every byte after `<REP GET BEGIN>\n` and before the start-of-line `<REP GET END md5>` marker. This checksum verifies tracker-file content and is not the `MD5:` value of the shared file inside the metadata.
+
+## Person 2 tracker module
+
+`tracker/include/tracker_handlers.h` supplies the shared store, dispatcher, and all four named handlers. Workers submit one full newline-terminated frame. The module returns an allocated reply snapshot after releasing its internal lock; the worker sends it and closes the connection. No additional metadata lock is needed around dispatch or socket writes.
+
+LIST/GET errors are unspecified in the assignment; the module uses `<REP LIST fail>\n` and `<REP GET fail>\n`. Unknown commands use `<unknown fail>\n`; malformed transport frames may receive `<fail>\n`. Peer expiry defaults to a common 900-second interval because the wire protocol contains no per-peer interval. Each IP/port/range tuple refreshes independently; different ranges coexist. See `tracker/README.md` for storage rules.
 
 ## Peer chunk protocol version 1
 

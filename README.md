@@ -1,6 +1,8 @@
 # CS 4390 P2P Project
 
-This repository contains the peer command-line interface, tracker client, verified tracker metadata cache, threaded upload listener, parallel downloader, example configurations, and local integration tests. The tracker server and persistent download recovery remain teammate-owned integration work.
+This repository contains the threaded tracker server, persistent tracker command handlers, peer command-line interface, verified metadata cache, threaded upload listener, and parallel downloader. Persistent download recovery remains teammate-owned work.
+
+See [tracker/README.md](tracker/README.md) for the shared store, wire replies, and server configuration.
 
 Build and test on Linux:
 
@@ -8,6 +10,17 @@ Build and test on Linux:
 make
 make test
 ```
+
+Start the tracker from its directory so it reads `sconfig` (port 39000 and
+metadata directory `torrents` in the supplied example):
+
+```sh
+(cd tracker && ./tracker)
+```
+
+The default build uses the real persistent handlers. Stub replies are confined
+to the networking test executable. Root `make test` includes a real tracker and
+peer transfer test in addition to the separate module tests.
 
 Run a peer with one of the three example configuration directories:
 

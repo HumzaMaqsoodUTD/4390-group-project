@@ -1,0 +1,18 @@
+python3 tests/test_handlers.py ./build/libtracker_test.so ./build/peer_client_probe --unit-only
+test_concurrent_creates_updates_and_reads (__main__.HandlerTests.test_concurrent_creates_updates_and_reads) ... ok
+test_corruption_and_special_files (__main__.HandlerTests.test_corruption_and_special_files) ... ok
+test_create_duplicate_and_persistence (__main__.HandlerTests.test_create_duplicate_and_persistence) ... ok
+test_custom_expiry_and_optional_metadata_description (__main__.HandlerTests.test_custom_expiry_and_optional_metadata_description) ... ok
+test_existing_peer_client_over_socketpair (__main__.HandlerTests.test_existing_peer_client_over_socketpair) ... ok
+test_existing_peer_client_over_tcp (__main__.HandlerTests.test_existing_peer_client_over_tcp) ... skipped 'unit-only run: TCP compatibility test requires socket binding'
+test_invalid_arguments_do_not_change_metadata (__main__.HandlerTests.test_invalid_arguments_do_not_change_metadata) ... ok
+test_list_get_sort_comments_and_repeated_calls (__main__.HandlerTests.test_list_get_sort_comments_and_repeated_calls) ... ok
+test_named_handlers (__main__.HandlerTests.test_named_handlers) ... ok
+test_optional_description_and_empty_file (__main__.HandlerTests.test_optional_description_and_empty_file) ... ok
+test_storage_write_failure_preserves_original (__main__.HandlerTests.test_storage_write_failure_preserves_original) ... ok
+test_update_refresh_multiple_segments_and_expiry (__main__.HandlerTests.test_update_refresh_multiple_segments_and_expiry) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 0.061s
+
+OK (skipped=1)

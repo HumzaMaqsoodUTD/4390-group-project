@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import pathlib
+import platform
 import socket
 import subprocess
 import sys
@@ -151,12 +152,14 @@ def run(binary: str) -> None:
             "<updatetracker sample.bin succ>",
             "<REP LIST 1>",
             "cached verified tracker metadata:",
+            "download complete:",
             "tracker metadata MD5 mismatch",
             "peer stopped cleanly",
         ]
         for expected in required_output:
             assert expected in output, f"missing {expected!r}\n--- output ---\n{output}"
-        assert (temp / "cache" / "sample.track").read_bytes() == track_body
+        assert not (temp / "cache" / "sample.track").exists()
+        assert (shared / "sample.bin").read_bytes() == sample
         assert not (temp / "cache" / "corrupt.track").exists()
         expected_requests = {
             "<REQ LIST>\n",
@@ -169,11 +172,11 @@ def run(binary: str) -> None:
 
         print("PASS build/runtime: peer process started and stopped cleanly")
         print("PASS tracker commands: createtracker, updatetracker, REQ LIST, GET")
-        print("PASS tracker cache: valid metadata cached; tampered MD5 rejected")
+        print("PASS tracker cache: metadata verified; matching complete file cleans cache; tampered MD5 rejected")
         print("PASS upload concurrency: 4 simultaneous binary chunk requests")
         print("PASS upload boundaries: 1 and 1024 accepted; 1025 rejected")
         print("PASS upload validation: range, traversal, malformed, abrupt disconnect")
-        print("NOTE environment: one Linux host using loopback mock tracker")
+        print(f"NOTE environment: one {platform.system()} host using loopback mock tracker")
         print("--- peer observed output ---")
         print(output.rstrip())
 

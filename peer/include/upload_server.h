@@ -2,7 +2,6 @@
 #define UPLOAD_SERVER_H
 
 #include <pthread.h>
-#include <semaphore.h>
 #include <stddef.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -12,7 +11,9 @@ typedef struct {
     uint16_t port;
     char shared_dir[4096];
     pthread_t thread;
-    sem_t worker_slots;
+    pthread_mutex_t workers_mutex;
+    pthread_cond_t workers_finished;
+    unsigned active_workers;
     atomic_int stopping;
 } upload_server_t;
 

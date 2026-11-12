@@ -15,8 +15,8 @@ make -C tracker test
 ```
 
 `make` and `make test` at the repository root also include this module and the
-Person 3/4 peer. The complete peer targets Linux. The tracker and its module
-tests also build on macOS. `make -C tracker test-integration` builds the peer
+Person 3/4 peer. The peer, tracker, and tests build on Linux and macOS.
+`make -C tracker test-integration` builds the peer
 and exercises the actual server, store, and peer implementations together.
 
 The first two lines of `sconfig` are the listening port and metadata directory.
@@ -151,17 +151,17 @@ they do not guarantee directory-entry durability after sudden power loss.
   stored timestamps or remove rows. No background expiration thread is included.
 - The peer listing is an availability advertisement, not proof that a remote
   peer actually possesses the file. MD5 is used as required by the assignment.
-- The store supports zero-byte files with `[0,0)` seed rows. The current Person 4
-  downloader rejects zero-length peer rows, so automatic empty-file transfers
-  require a downloader follow-up. Nonempty full transfers are covered below.
+- The store and downloader support zero-byte files with `[0,0)` seed rows.
+  The downloader rejects zero-length rows for nonempty files, verifies the
+  empty-file MD5, and sends a zero-length completion update.
 
 ## Verified here
 
 On November 11, 2026, the native macOS tracker built with warnings treated as
 errors and passed all 12 handler tests, including the previously skipped TCP
 test. Four networking test groups also passed. The full existing peer suite
-passed with the external Mac semaphore adapter used during review; production
-peer sources still target Linux.
+passes natively on macOS using the portable pthread worker limit. No external
+semaphore adapter is needed for the current peer.
 
 `test-integration` passed with the real Person 1 server, Person 2 store, and
 Person 3/4 peers: manual CREATE/UPDATE/LIST, verified metadata GET, two concurrent

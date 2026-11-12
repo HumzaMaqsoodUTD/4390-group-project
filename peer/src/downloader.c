@@ -9,10 +9,12 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -21,6 +23,13 @@
 #define DOWNLOAD_MAX_PEERS 4096U
 #define DOWNLOAD_FUTURE_SKEW 300U
 #define DOWNLOAD_NO_PROGRESS_REFRESHES 1U
+
+static atomic_int stop_requested;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal cancellation needs lock-free atomic int");
+
+void download_request_stop(void) {
+    atomic_store(&stop_requested, 1);
+}
 
 enum {
     DOWNLOAD_OK,
@@ -61,6 +70,9 @@ typedef struct {
     int failure;
     char error[512];
     pthread_mutex_t mutex;
+    pthread_cond_t changed;
+    unsigned active_workers;
+    int journal_fd;
     download_segment_callback_t segment_complete;
     void *callback_context;
 } download_context_t;
@@ -133,7 +145,7 @@ static int parse_peer(char *line, download_peer_t *peer) {
         parse_number(fields[2], &peer->start) != 0 ||
         parse_number(fields[3], &peer->end) != 0 ||
         parse_number(fields[4], &peer->timestamp) != 0 ||
-        peer->end <= peer->start) {
+        peer->end < peer->start) {
         return -1;
     }
     strcpy(peer->host, fields[0]);
@@ -238,6 +250,10 @@ static int read_metadata(const char *path, download_metadata_t *metadata,
         goto done;
     }
     for (i = 0; i < metadata->peer_count; i++) {
+        if (metadata->peers[i].start == metadata->peers[i].end && metadata->size != 0) {
+            snprintf(error, error_size, "invalid empty peer range for nonempty file");
+            goto done;
+        }
         if (metadata->peers[i].end > metadata->size) {
             snprintf(error, error_size, "tracker peer range exceeds file size");
             goto done;
@@ -313,7 +329,8 @@ static int receive_chunk(const download_peer_t *peer, const char *filename,
         return -1;
     }
     snprintf(expected, sizeof(expected), PEER_DATA_FORMAT, wanted);
-    if (recv_line_limited(fd, header, sizeof(header)) <= 0 ||
+    ssize_t header_length = recv_line_limited(fd, header, sizeof(header));
+    if (header_length <= 0 ||
         strcmp(header, expected) != 0) {
         snprintf(error, error_size, "invalid chunk response from %s:%u",
                  peer->host, (unsigned)peer->port);
@@ -366,6 +383,14 @@ static int record_completed(download_context_t *context, uint64_t start, uint64_
     size_t first = 0;
     size_t last;
     uint64_t added = end - start;
+    size_t overlap;
+    for (overlap = 0; overlap < context->completed_count; overlap++) {
+        uint64_t left = start > context->completed[overlap].start ?
+                        start : context->completed[overlap].start;
+        uint64_t right = end < context->completed[overlap].end ?
+                         end : context->completed[overlap].end;
+        if (left < right) added -= right - left;
+    }
     while (first < context->completed_count && context->completed[first].end < start) {
         first++;
     }
@@ -399,6 +424,119 @@ static int record_completed(download_context_t *context, uint64_t start, uint64_
     return 0;
 }
 
+static int write_file_all(int fd, const void *bytes, size_t length) {
+    const unsigned char *cursor = bytes;
+    while (length != 0) {
+        ssize_t count = write(fd, cursor, length);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return -1;
+        cursor += count;
+        length -= (size_t)count;
+    }
+    return 0;
+}
+
+/* Data reaches disk before its range is committed to the append-only journal.
+ * Restart rechecks each recorded chunk, so torn/missing data is downloaded again. */
+static int persist_range(download_context_t *context, uint64_t start, uint64_t end,
+                         const unsigned char *data) {
+    char digest[33], line[128];
+    int length;
+    md5_bytes(data, (size_t)(end - start), digest);
+    length = snprintf(line, sizeof(line), "%" PRIu64 " %" PRIu64 " %s\n", start, end, digest);
+    if (length < 0 || (size_t)length >= sizeof(line) || fsync(context->file_fd) != 0 ||
+        write_file_all(context->journal_fd, line, (size_t)length) != 0 ||
+        fsync(context->journal_fd) != 0) return -1;
+    return 0;
+}
+
+static int load_progress(download_context_t *context, const char *path,
+                         char *error, size_t error_size) {
+    const download_metadata_t *metadata = context->metadata;
+    char header[384], line[384];
+    struct stat status;
+    FILE *journal;
+    off_t good_offset;
+    int length = snprintf(header, sizeof(header), "P2P1 %s %" PRIu64 " %s\n",
+                          metadata->filename, metadata->size, metadata->md5);
+    if (length < 0 || (size_t)length >= sizeof(header)) return -1;
+    context->journal_fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (context->journal_fd < 0 || fstat(context->journal_fd, &status) != 0 ||
+        !S_ISREG(status.st_mode)) goto io_error;
+    if (status.st_size == 0) {
+        if (ftruncate(context->file_fd, 0) != 0 ||
+            write_file_all(context->journal_fd, header, (size_t)length) != 0 ||
+            fsync(context->journal_fd) != 0) goto io_error;
+        return 0;
+    }
+    {
+        int copy_fd = dup(context->journal_fd);
+        if (copy_fd < 0) goto io_error;
+        journal = fdopen(copy_fd, "r");
+        if (journal == NULL) {
+            close(copy_fd);
+            goto io_error;
+        }
+    }
+    if (fgets(line, sizeof(line), journal) == NULL || strcmp(line, header) != 0) {
+        fclose(journal);
+        /* No trustworthy association remains between the bytes and this
+         * metadata identity. Restart only the hidden partial file. */
+        if (ftruncate(context->file_fd, 0) != 0 || ftruncate(context->journal_fd, 0) != 0 ||
+            write_file_all(context->journal_fd, header, (size_t)length) != 0 ||
+            fsync(context->journal_fd) != 0) goto io_error;
+        printf("restarting %s: checkpoint identity is unavailable or changed\n", metadata->filename);
+        fflush(stdout);
+        return 0;
+    }
+    good_offset = ftello(journal);
+    while (fgets(line, sizeof(line), journal) != NULL) {
+        char *save = NULL;
+        char *start_text, *end_text, *digest;
+        uint64_t start, end;
+        unsigned char data[PEER_MAX_CHUNK];
+        char actual[33];
+        size_t have = 0;
+        if (strchr(line, '\n') == NULL) break;
+        start_text = strtok_r(line, " \n", &save);
+        end_text = strtok_r(NULL, " \n", &save);
+        digest = strtok_r(NULL, " \n", &save);
+        if (!start_text || !end_text || !digest || strtok_r(NULL, " \n", &save) ||
+            parse_number(start_text, &start) != 0 || parse_number(end_text, &end) != 0 ||
+            start >= end || end > metadata->size || end - start > PEER_MAX_CHUNK ||
+            strlen(digest) != 32) break;
+        good_offset = ftello(journal);
+        while (have < (size_t)(end - start)) {
+            ssize_t count = pread(context->file_fd, data + have,
+                                  (size_t)(end - start) - have, (off_t)(start + have));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) break;
+            have += (size_t)count;
+        }
+        if (have != (size_t)(end - start)) continue;
+        md5_bytes(data, have, actual);
+        if (strcmp(actual, digest) != 0) continue;
+        if (record_completed(context, start, end) != 0) {
+            fclose(journal);
+            goto io_error;
+        }
+    }
+    if (ferror(journal)) {
+        fclose(journal);
+        goto io_error;
+    }
+    fclose(journal);
+    if (good_offset < 0 || ftruncate(context->journal_fd, good_offset) != 0) goto io_error;
+    if (context->completed_bytes != 0) {
+        printf("resuming %s: %" PRIu64 " durable bytes\n", metadata->filename, context->completed_bytes);
+        fflush(stdout);
+    }
+    return 0;
+io_error:
+    snprintf(error, error_size, "cannot load durable download progress: %s", strerror(errno));
+    return -1;
+}
+
 static void *download_worker(void *opaque) {
     download_context_t *context = opaque;
     const download_metadata_t *metadata = context->metadata;
@@ -413,6 +551,10 @@ static void *download_worker(void *opaque) {
         char detail[256] = "no eligible peers";
         char message[512];
         pthread_mutex_lock(&context->mutex);
+        if (atomic_load(&stop_requested)) {
+            context->failure = DOWNLOAD_FATAL;
+            snprintf(context->error, sizeof(context->error), "download interrupted; progress saved");
+        }
         if (context->failure != DOWNLOAD_OK) {
             pthread_mutex_unlock(&context->mutex);
             break;
@@ -500,57 +642,121 @@ static void *download_worker(void *opaque) {
             snprintf(context->error, sizeof(context->error),
                      "out of memory recording completed ranges");
         }
+        if (context->failure != DOWNLOAD_FATAL && persist_range(context, start, end, data) != 0) {
+            context->failure = DOWNLOAD_FATAL;
+            snprintf(context->error, sizeof(context->error), "cannot persist completed download range");
+        }
         pthread_mutex_unlock(&context->mutex);
     }
+    pthread_mutex_lock(&context->mutex);
+    context->active_workers--;
+    pthread_cond_broadcast(&context->changed);
+    pthread_mutex_unlock(&context->mutex);
     return NULL;
+}
+
+static int refresh_metadata(const peer_config_t *config, const char *track_name,
+                            const char *track_path, const download_metadata_t *original,
+                            download_metadata_t *refreshed, char *error, size_t error_size) {
+    char directory[PATH_MAX], path[PATH_MAX];
+    peer_config_t refresh_config = *config;
+    int status = -1;
+    memset(refreshed, 0, sizeof(*refreshed));
+    if (join_path(directory, sizeof(directory), config->cache_dir, ".refresh-XXXXXX") != 0 ||
+        mkdtemp(directory) == NULL) {
+        snprintf(error, error_size, "cannot stage tracker refresh: %s", strerror(errno));
+        return -1;
+    }
+    if (join_path(path, sizeof(path), directory, track_name) != 0) {
+        rmdir(directory);
+        snprintf(error, error_size, "tracker refresh path is too long");
+        return -1;
+    }
+    strcpy(refresh_config.cache_dir, directory);
+    puts("refreshing tracker metadata for unfinished download");
+    fflush(stdout);
+    if (tracker_get_and_cache(&refresh_config, track_name, error, error_size) != 0 ||
+        read_metadata(path, refreshed, error, error_size) != 0) goto done;
+    if (strcmp(refreshed->filename, original->filename) != 0 ||
+        refreshed->size != original->size || strcmp(refreshed->md5, original->md5) != 0) {
+        snprintf(error, error_size, "tracker file identity changed during download");
+        goto done;
+    }
+    if (rename(path, track_path) != 0) {
+        snprintf(error, error_size, "cannot replace cached tracker: %s", strerror(errno));
+        goto done;
+    }
+    status = 0;
+done:
+    unlink(path);
+    rmdir(directory);
+    if (status != 0) {
+        free(refreshed->peers);
+        refreshed->peers = NULL;
+    }
+    return status;
 }
 
 int download_file(const peer_config_t *config, const char *track_name,
                   download_segment_callback_t segment_complete, void *callback_context,
                   download_result_t *result, char *error, size_t error_size) {
-    char track_path[PATH_MAX];
-    char temp_dir[PATH_MAX];
-    char temp_path[PATH_MAX];
-    char refresh_dir[PATH_MAX];
-    char refresh_path[PATH_MAX];
-    char final_path[PATH_MAX];
-    char actual_md5[33];
+    char track_path[PATH_MAX], temp_dir[PATH_MAX], temp_path[PATH_MAX];
+    char state_path[PATH_MAX], lock_path[PATH_MAX], final_path[PATH_MAX];
+    char key[33], name[48], actual_md5[33];
     uint64_t actual_size;
-    download_metadata_t metadata;
-    download_context_t context;
+    download_metadata_t metadata = {0};
+    download_context_t context = {0};
     pthread_t workers[DOWNLOAD_WORKERS];
-    size_t worker_count = 0;
-    size_t i;
     unsigned no_progress_refreshes = 0;
-    int fd = -1;
-    int status = -1;
-    int mutex_ready = 0;
-    int refresh_ready = 0;
-    peer_config_t refresh_config;
+    int fd = -1, lock_fd = -1, status = -1;
+    int mutex_ready = 0, condition_ready = 0, discard_progress = 0;
     struct stat existing;
+    context.journal_fd = -1;
 
     if (!safe_token(track_name)) {
         snprintf(error, error_size, "download requires a safe tracker filename");
         return -1;
     }
-    if (tracker_get_and_cache(config, track_name, error, error_size) != 0) {
+    if (join_path(temp_dir, sizeof(temp_dir), config->shared_dir, ".downloads") != 0 ||
+        ensure_directory(temp_dir, error, error_size) != 0 ||
+        lstat(temp_dir, &existing) != 0 || !S_ISDIR(existing.st_mode)) {
+        snprintf(error, error_size, "download staging path must be a directory");
         return -1;
     }
-    if (join_path(track_path, sizeof(track_path), config->cache_dir, track_name) != 0) {
-        snprintf(error, error_size, "tracker cache path is too long");
-        return -1;
-    }
-    if (read_metadata(track_path, &metadata, error, error_size) != 0) {
-        return -1;
-    }
-    if (join_path(final_path, sizeof(final_path), config->shared_dir,
-                  metadata.filename) != 0 ||
-        join_path(temp_dir, sizeof(temp_dir), config->shared_dir, ".downloads") != 0 ||
-        join_path(temp_path, sizeof(temp_path), temp_dir, "download-XXXXXX") != 0) {
-        snprintf(error, error_size, "download path is too long");
+    md5_bytes((const unsigned char *)track_name, strlen(track_name), key);
+    snprintf(name, sizeof(name), "%s.part", key);
+    if (join_path(temp_path, sizeof(temp_path), temp_dir, name) != 0) goto path_error;
+    snprintf(name, sizeof(name), "%s.state", key);
+    if (join_path(state_path, sizeof(state_path), temp_dir, name) != 0) goto path_error;
+    snprintf(name, sizeof(name), "%s.lock", key);
+    if (join_path(lock_path, sizeof(lock_path), temp_dir, name) != 0 ||
+        join_path(track_path, sizeof(track_path), config->cache_dir, track_name) != 0) goto path_error;
+    lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (lock_fd < 0 || fstat(lock_fd, &existing) != 0 || !S_ISREG(existing.st_mode)) {
+        snprintf(error, error_size, "cannot open download lock: %s", strerror(errno));
         goto done;
     }
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        snprintf(error, error_size, "download already active: %s", track_name);
+        status = (errno == EWOULDBLOCK || errno == EAGAIN) ? 1 : -1;
+        goto done;
+    }
+    if (atomic_load(&stop_requested)) {
+        snprintf(error, error_size, "download interrupted; progress saved");
+        goto done;
+    }
+    if (tracker_get_and_cache(config, track_name, error, error_size) != 0 ||
+        read_metadata(track_path, &metadata, error, error_size) != 0) goto done;
+    if (join_path(final_path, sizeof(final_path), config->shared_dir, metadata.filename) != 0)
+        goto path_error;
     if (lstat(final_path, &existing) == 0) {
+        /* Recognize verified existing files, including the publish/cleanup crash window. */
+        if (S_ISREG(existing.st_mode) &&
+            md5_file(final_path, actual_md5, &actual_size, error, error_size) == 0 &&
+            actual_size == metadata.size && strcmp(actual_md5, metadata.md5) == 0) {
+            status = 0;
+            goto completed;
+        }
         snprintf(error, error_size, "destination already exists: %s", metadata.filename);
         goto done;
     }
@@ -558,19 +764,11 @@ int download_file(const peer_config_t *config, const char *track_name,
         snprintf(error, error_size, "cannot inspect destination: %s", strerror(errno));
         goto done;
     }
-    if (ensure_directory(temp_dir, error, error_size) != 0) {
+    fd = open(temp_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0 || fstat(fd, &existing) != 0 || !S_ISREG(existing.st_mode)) {
+        snprintf(error, error_size, "cannot open durable download file: %s", strerror(errno));
         goto done;
     }
-    if (lstat(temp_dir, &existing) != 0 || !S_ISDIR(existing.st_mode)) {
-        snprintf(error, error_size, "download staging path must be a directory");
-        goto done;
-    }
-    fd = mkstemp(temp_path);
-    if (fd < 0) {
-        snprintf(error, error_size, "cannot create temporary download: %s", strerror(errno));
-        goto done;
-    }
-    memset(&context, 0, sizeof(context));
     context.metadata = &metadata;
     context.max_age = config->update_interval * 2U;
     context.file_fd = fd;
@@ -581,81 +779,86 @@ int download_file(const peer_config_t *config, const char *track_name,
         goto done;
     }
     mutex_ready = 1;
-    while (metadata.size > 0) {
+    if (monotonic_condition_init(&context.changed) != 0) {
+        snprintf(error, error_size, "cannot initialize download condition");
+        goto done;
+    }
+    condition_ready = 1;
+    if (load_progress(&context, state_path, error, error_size) != 0) goto done;
+    while (context.completed_bytes < metadata.size) {
         uint64_t before = context.completed_bytes;
-        download_metadata_t refreshed;
+        download_metadata_t refreshed = {0};
         char refresh_error[512];
+        size_t i, worker_count = 0;
+        int timed_refresh = 0, refresh_status = -1;
+        struct timespec deadline;
         context.next_offset = 0;
         context.failure = DOWNLOAD_OK;
-        worker_count = 0;
         for (i = 0; i < DOWNLOAD_WORKERS; i++) {
+            pthread_mutex_lock(&context.mutex);
+            context.active_workers++;
+            pthread_mutex_unlock(&context.mutex);
             if (pthread_create(&workers[i], NULL, download_worker, &context) != 0) {
+                pthread_mutex_lock(&context.mutex);
+                context.active_workers--;
+                pthread_mutex_unlock(&context.mutex);
                 fail_download(&context, DOWNLOAD_FATAL, "cannot start download worker");
                 break;
             }
             worker_count++;
         }
-        for (i = 0; i < worker_count; i++) {
-            pthread_join(workers[i], NULL);
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_sec += config->update_interval;
+        pthread_mutex_lock(&context.mutex);
+        while (context.active_workers != 0 && context.failure == DOWNLOAD_OK) {
+            int waited = monotonic_condition_wait(&context.changed, &context.mutex, &deadline);
+            if (waited == ETIMEDOUT && context.completed_bytes < metadata.size) {
+                context.failure = DOWNLOAD_RETRYABLE;
+                snprintf(context.error, sizeof(context.error), "periodic tracker refresh");
+                timed_refresh = 1;
+                break;
+            }
+            if (waited != 0 && waited != ETIMEDOUT) {
+                context.failure = DOWNLOAD_FATAL;
+                snprintf(context.error, sizeof(context.error), "download timer failed");
+            }
         }
-        if (context.failure == DOWNLOAD_OK && context.completed_bytes == metadata.size) {
+        if (context.failure == DOWNLOAD_RETRYABLE && context.active_workers != 0)
+            timed_refresh = 1;
+        pthread_mutex_unlock(&context.mutex);
+        /* Refresh while old requests finish, without mutating their peer list. */
+        if (timed_refresh && !atomic_load(&stop_requested)) {
+            refresh_status = refresh_metadata(config, track_name, track_path, &metadata,
+                                                &refreshed, refresh_error, sizeof(refresh_error));
+        }
+        for (i = 0; i < worker_count; i++) pthread_join(workers[i], NULL);
+        if (context.failure == DOWNLOAD_FATAL || atomic_load(&stop_requested)) {
+            free(refreshed.peers);
+            snprintf(error, error_size, "%s", atomic_load(&stop_requested) ?
+                     "download interrupted; progress saved" : context.error);
+            goto done;
+        }
+        if (timed_refresh && refresh_status != 0) {
+            snprintf(error, error_size, "cannot refresh tracker metadata: %.450s", refresh_error);
+            goto done;
+        }
+        if (context.completed_bytes == metadata.size) {
+            free(refreshed.peers);
             break;
         }
         if (context.failure == DOWNLOAD_OK) {
             snprintf(error, error_size, "download workers did not complete every range");
             goto done;
         }
-        if (context.failure == DOWNLOAD_FATAL ||
-            (before == context.completed_bytes &&
-             no_progress_refreshes >= DOWNLOAD_NO_PROGRESS_REFRESHES)) {
+        if (before == context.completed_bytes &&
+            no_progress_refreshes >= DOWNLOAD_NO_PROGRESS_REFRESHES) {
+            free(refreshed.peers);
             snprintf(error, error_size, "%s", context.error);
             goto done;
         }
-        no_progress_refreshes = before == context.completed_bytes ?
-                                no_progress_refreshes + 1U : 0U;
-        if (!refresh_ready) {
-            if (join_path(refresh_dir, sizeof(refresh_dir), config->cache_dir,
-                          ".refresh-XXXXXX") != 0 ||
-                join_path(refresh_path, sizeof(refresh_path), refresh_dir,
-                          track_name) != 0) {
-                snprintf(error, error_size, "tracker refresh path is too long");
-                goto done;
-            }
-            if (mkdtemp(refresh_dir) == NULL) {
-                snprintf(error, error_size, "cannot stage tracker refresh: %s",
-                         strerror(errno));
-                goto done;
-            }
-            refresh_ready = 1;
-            if (join_path(refresh_path, sizeof(refresh_path), refresh_dir,
-                          track_name) != 0) {
-                snprintf(error, error_size, "tracker refresh path is too long");
-                goto done;
-            }
-            refresh_config = *config;
-            strcpy(refresh_config.cache_dir, refresh_dir);
-        }
-        puts("refreshing tracker metadata for unfinished download");
-        if (tracker_get_and_cache(&refresh_config, track_name, refresh_error,
-                                  sizeof(refresh_error)) != 0) {
-            snprintf(error, error_size, "cannot refresh tracker metadata: %.450s",
-                     refresh_error);
-            goto done;
-        }
-        if (read_metadata(refresh_path, &refreshed, error, error_size) != 0) {
-            goto done;
-        }
-        if (strcmp(refreshed.filename, metadata.filename) != 0 ||
-            refreshed.size != metadata.size || strcmp(refreshed.md5, metadata.md5) != 0) {
-            free(refreshed.peers);
-            snprintf(error, error_size, "tracker file identity changed during download");
-            goto done;
-        }
-        if (rename(refresh_path, track_path) != 0) {
-            free(refreshed.peers);
-            snprintf(error, error_size, "cannot replace cached tracker: %s", strerror(errno));
-            goto done;
-        }
+        no_progress_refreshes = before == context.completed_bytes ? no_progress_refreshes + 1U : 0U;
+        if (!timed_refresh && refresh_metadata(config, track_name, track_path, &metadata,
+                                               &refreshed, error, error_size) != 0) goto done;
         free(metadata.peers);
         metadata = refreshed;
     }
@@ -663,41 +866,40 @@ int download_file(const peer_config_t *config, const char *track_name,
         snprintf(error, error_size, "cannot sync downloaded file: %s", strerror(errno));
         goto done;
     }
-    if (md5_file(temp_path, actual_md5, &actual_size, error, error_size) != 0) {
-        goto done;
-    }
+    if (md5_file(temp_path, actual_md5, &actual_size, error, error_size) != 0) goto done;
     if (actual_size != metadata.size || strcmp(actual_md5, metadata.md5) != 0) {
         snprintf(error, error_size, "downloaded file size or MD5 does not match tracker");
+        discard_progress = 1;
         goto done;
     }
     if (link(temp_path, final_path) != 0) {
         snprintf(error, error_size, "cannot publish downloaded file: %s", strerror(errno));
         goto done;
     }
-    if (unlink(track_path) != 0 && errno != ENOENT) {
-        fprintf(stderr, "download completed but cannot remove cached tracker: %s\n",
-                strerror(errno));
-    }
+    status = 0;
+completed:
+    if (unlink(track_path) != 0 && errno != ENOENT)
+        fprintf(stderr, "download completed but cannot remove cached tracker: %s\n", strerror(errno));
     if (result != NULL) {
         strcpy(result->filename, metadata.filename);
         result->size = metadata.size;
     }
-    printf("download complete: %s (%" PRIu64 " bytes, MD5 %s)\n",
-           final_path, metadata.size, actual_md5);
-    status = 0;
+    printf("download complete: %s (%" PRIu64 " bytes, MD5 %s)\n", final_path, metadata.size, actual_md5);
+    fflush(stdout);
+    goto done;
+path_error:
+    snprintf(error, error_size, "download path is too long");
 done:
-    if (refresh_ready) {
-        unlink(refresh_path);
-        rmdir(refresh_dir);
-    }
-    if (mutex_ready) {
-        pthread_mutex_destroy(&context.mutex);
-        free(context.completed);
-    }
-    if (fd >= 0) {
-        close(fd);
+    if (condition_ready) pthread_cond_destroy(&context.changed);
+    if (mutex_ready) pthread_mutex_destroy(&context.mutex);
+    free(context.completed);
+    if (context.journal_fd >= 0) close(context.journal_fd);
+    if (fd >= 0) close(fd);
+    if (status == 0 || discard_progress) {
         unlink(temp_path);
+        unlink(state_path);
     }
+    if (lock_fd >= 0) close(lock_fd);
     free(metadata.peers);
     return status;
 }

@@ -13,6 +13,38 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+int monotonic_condition_init(pthread_cond_t *condition) {
+#ifdef __APPLE__
+    return pthread_cond_init(condition, NULL);
+#else
+    pthread_condattr_t attributes;
+    int status = pthread_condattr_init(&attributes);
+    if (status != 0) return status;
+    status = pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
+    if (status == 0) status = pthread_cond_init(condition, &attributes);
+    pthread_condattr_destroy(&attributes);
+    return status;
+#endif
+}
+
+int monotonic_condition_wait(pthread_cond_t *condition, pthread_mutex_t *mutex,
+                             const struct timespec *deadline) {
+#ifdef __APPLE__
+    struct timespec now, remaining;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    remaining.tv_sec = deadline->tv_sec - now.tv_sec;
+    remaining.tv_nsec = deadline->tv_nsec - now.tv_nsec;
+    if (remaining.tv_nsec < 0) {
+        remaining.tv_sec--;
+        remaining.tv_nsec += 1000000000L;
+    }
+    if (remaining.tv_sec < 0) return ETIMEDOUT;
+    return pthread_cond_timedwait_relative_np(condition, mutex, &remaining);
+#else
+    return pthread_cond_timedwait(condition, mutex, deadline);
+#endif
+}
+
 typedef struct {
     uint32_t h[4];
     uint64_t bytes;

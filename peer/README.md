@@ -2,7 +2,7 @@
 
 ## Build and run
 
-Requirements are Linux, a C11 compiler, POSIX sockets, pthreads, `make`, and Python 3 for tests. Production code has no third-party runtime dependency.
+Requirements are Linux or macOS, a C11 compiler, POSIX sockets, pthreads, `make`, and Python 3 for tests. Production code has no third-party runtime dependency. The upload worker limit uses a mutex/condition pair and builds natively on both platforms.
 
 ```sh
 make -C peer
@@ -26,7 +26,7 @@ The CLI adds the required angle brackets and newline to tracker commands. It als
 
 ## Downloading
 
-The downloader uses up to eight workers. It divides the available ranges into requests of at most 1,024 bytes, tries the freshest eligible peer for each range first, falls back to older eligible peers, and assembles the received bytes. It checks the final size and MD5 before publishing the file in the shared directory and removing the cached tracker. Existing destination files are never overwritten. Downloads are staged in `shared/.downloads`, which the upload listener and periodic updater do not expose as a shared file. After a successful nonempty download, the peer sends a full-range tracker update; the periodic updater will also advertise the completed file.
+The downloader uses up to eight workers. It divides the available ranges into requests of at most 1,024 bytes, tries the freshest eligible peer for each range first, falls back to older eligible peers, and assembles the received bytes. It checks the final size and MD5 before publishing the file and removing the cached tracker. Existing files are never overwritten: a matching complete file is verified and its cache cleaned; a differing destination is preserved with an error. Zero-byte files accept the tracker's `[0,0)` rows, make no chunk requests, and still verify MD5 and send a completion update.
 
 For example, after the seed has registered `sample.bin`, run:
 
@@ -35,9 +35,17 @@ REQ LIST
 GET sample.bin.track
 ```
 
-The downloader currently expects the verified tracker body to contain `Filename:`, `Filesize:`, and `MD5:` lines, an optional `Description:` line, and peer entries in the form `IPv4:port:start:end:timestamp`. Ranges are `[start, end)` and timestamps are Unix seconds. A peer entry is fresh for twice the configured update interval, with up to five minutes of future clock skew allowed. These metadata and expiry conventions need confirmation against the team's tracker implementation. When eligible peers fail or expire, the downloader refreshes verified tracker metadata and retains completed ranges in memory. It rejects a refreshed filename, size, or MD5 that differs from the original and stops after a refresh makes no progress.
+The verified tracker body contains `Filename:`, `Filesize:`, and `MD5:` lines, an optional `Description:` line, and peer entries in the form `IPv4:port:start:end:timestamp`. Ranges are `[start,end)` and timestamps are Unix seconds. A peer entry is fresh for twice the configured update interval, with up to five minutes of future clock skew allowed. The integrated tracker defaults to a common 900-second expiry policy; per-peer expiry negotiation is not part of the wire protocol.
 
-The `download_file` interface in `include/downloader.h` accepts an optional segment-completion callback. Calls are serialized and can arrive in any order. Each callback receives the staging file descriptor and the newly written `[start, end)` range, allowing the recovery module to copy bytes or record progress. The descriptor is valid during the callback; returning a nonzero value aborts the transfer. These ranges are received data, not individually checksum-verified segments, so they must not be advertised as verified. The current downloader removes its staging file on failure and does not yet resume downloads; Person 5's recovery module must coordinate its own persisted bytes and missing-range interface before enabling resume or partial sharing.
+Metadata refresh runs at the configured update interval, even while chunk requests are in flight, and also after source failure or expiry. Refresh uses a separate verified cache snapshot and never changes a peer list while workers use it. Completed ranges survive the refresh. A changed filename, size, or whole-file MD5 aborts that attempt. An attempt stops after repeated lack of progress; the background updater retries cached unfinished files at the configured interval.
+
+## Restart recovery
+
+Partial data and an append-only journal live in `shared/.downloads`; they are not exposed by the upload server or advertised to the tracker. Each completed range's bytes are synced before its offset and chunk MD5 are committed and synced to the journal. Startup rechecks those bytes and schedules only missing or damaged ranges. A torn journal tail is trimmed. An unusable header or a different metadata identity discards the untrusted hidden partial data and starts that file again. The final whole-file MD5 is always required before publication; checksum failure invalidates the partial progress.
+
+The peer scans cached trackers on startup and at each configured interval, with up to eight background download jobs. Per-file locks prevent a CLI request or another recovery job from writing the same state concurrently. `Ctrl-C`/termination requests stop after current socket operations and preserve committed progress. Stable `.lock` files may remain after success; partial data and journals are removed after verified publication. These tests cover process interruption and restart, not sudden hardware power-loss durability.
+
+The optional `download_file` segment callback remains serialized and may arrive out of order. It receives the staging descriptor and a newly received range, valid during the callback; nonzero aborts the attempt. Restored ranges are not replayed through the callback. Local checkpoint checksums detect disk changes but do not authenticate individual remote segments. Only final verified files are shared; partial-file serving remains outside this implementation. Return code `1` means another job already owns this download; `0` means complete and `-1` means failure with progress retained when usable.
 
 ## Configuration
 
@@ -51,7 +59,7 @@ Three collision-free local examples are under `configs/peer1`, `configs/peer2`, 
 make -C peer clean all test
 ```
 
-The tests use a threaded mock tracker. They cover tracker commands, automatic downloads after `GET`, cache cleanup, upload validation, a complete download from the real peer upload server, newest-peer selection and fallback, refreshed metadata during long transfers, checksum rejection, safe staging, overwrite protection, empty files, and the segment callback.
+The tests cover the tracker commands, automatic GET, cache cleanup, upload validation, real peer uploads, newest-peer selection/fallback, periodic metadata refresh, checksums, overwrite protection, empty files, and callbacks. Recovery tests kill a peer, restart without another GET, check that saved ranges are not downloaded again, damage saved data and journal headers/tails, and exercise timer refresh plus background retries. Root `make test` also runs the actual integrated tracker/store/peer tests.
 
 For a manual chunk request from another host:
 
@@ -68,4 +76,8 @@ python3 peer/tests/smoke_peer_upload.py PEER_IP PEER_PORT sample.bin 0 1024 --ou
 5. Start two smoke clients at once to show concurrent worker threads.
 
 The current automated evidence is single-host loopback testing. Do not mark the two-machine steps passed until the team performs and captures them.
+
+[The two-machine launcher](../docs/TWO_MACHINE_DEMO.md) prepares isolated configurations,
+captures the four CLI commands, verifies both a binary and empty file, and rejects
+same-host evidence. A second accessible physical computer is still required.
 

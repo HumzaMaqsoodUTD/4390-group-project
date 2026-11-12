@@ -1,10 +1,10 @@
 # CS 4390 P2P Project
 
-This repository contains the threaded tracker server, persistent tracker command handlers, peer command-line interface, verified metadata cache, threaded upload listener, and parallel downloader. Persistent download recovery remains teammate-owned work.
+This repository contains the threaded tracker server, persistent tracker command handlers, peer command-line interface, verified metadata cache, threaded upload listener, parallel downloader, and durable download recovery with periodic metadata refresh.
 
 See [tracker/README.md](tracker/README.md) for the shared store, wire replies, and server configuration.
 
-Build and test on Linux:
+Build and test on Linux or macOS:
 
 ```sh
 make
@@ -32,4 +32,9 @@ cd peer
 Before a cross-machine demo, replace `127.0.0.1` in each `clientThreadConfig.cfg` with the reachable tracker address, create the configured `shared` directory, and allow the peer listener ports through the host firewall.
 
 In the receiving peer, run `GET filename.track` to retrieve tracker metadata and download the named file. See [peer/README.md](peer/README.md) for metadata assumptions, file verification, and integration details.
+
+Incomplete downloads resume automatically on startup and retry at the configured
+update interval. Empty files are supported. See [docs/RECOVERY_VALIDATION.md](docs/RECOVERY_VALIDATION.md)
+for verification and [docs/TWO_MACHINE_DEMO.md](docs/TWO_MACHINE_DEMO.md) for the
+two-computer launcher. Physical two-machine execution remains pending a second host.
 

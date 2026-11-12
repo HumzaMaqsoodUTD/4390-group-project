@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import pathlib
+import platform
 import re
 import socket
 import socketserver
@@ -62,6 +63,7 @@ class TrackerHandler(socketserver.BaseRequestHandler):
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
 
 
 @contextmanager
@@ -180,9 +182,10 @@ def execute(binary: str, root: pathlib.Path, commands: str, timeout: int = 20):
                           timeout=timeout, check=True).stdout
 
 
-def assert_clean(shared: pathlib.Path) -> None:
+def assert_clean(shared: pathlib.Path, recoverable: bool = False) -> None:
     staging = shared / ".downloads"
-    assert not staging.exists() or not list(staging.iterdir())
+    allowed = {".lock", ".state", ".part"} if recoverable else {".lock"}
+    assert not staging.exists() or all(path.suffix in allowed for path in staging.iterdir())
 
 
 def updates(state: TrackerState) -> list[bytes]:
@@ -225,8 +228,13 @@ def test_real_peer(binary: str, root: pathlib.Path) -> None:
             assert len(updates(state)) == 1, state.requests
             assert_clean(shared)
             output = execute(binary, download_dir, "GET sample.bin.track\nquit\n")
-            assert "destination already exists" in output, output
+            assert "download complete:" in output, output
             assert (shared / "sample.bin").read_bytes() == data
+            assert not (download_dir / "cache" / "sample.bin.track").exists()
+            (shared / "sample.bin").write_bytes(b"keep existing different data")
+            output = execute(binary, download_dir, "GET sample.bin.track\nquit\n")
+            assert "destination already exists" in output, output
+            assert (shared / "sample.bin").read_bytes() == b"keep existing different data"
             assert (download_dir / "cache" / "sample.bin.track").exists()
         finally:
             seed_output, _ = seed.communicate("quit\n", timeout=15)
@@ -349,7 +357,7 @@ def test_refresh_after_failure(binary: str, root: pathlib.Path) -> None:
         assert hashlib.md5(data).hexdigest().encode() in cached
         assert hashlib.md5(altered).hexdigest().encode() not in cached
         assert not list((changed_dir / "cache").glob(".refresh-*"))
-        assert_clean(changed_shared)
+        assert_clean(changed_shared, recoverable=True)
     print("PASS failed peers trigger verified metadata refresh; changed file identity is rejected")
 
 
@@ -418,6 +426,8 @@ def test_missing_ranges_and_metadata(binary: str, root: pathlib.Path) -> None:
              "no fresh peer covers byte 1000"),
             ("unsafe", track(data, [(port, 0, len(data), now)], "../sample.bin"),
              "invalid tracker filename"),
+            ("empty_range_nonempty", track(data, [(port, 1, 1, now)]), "invalid empty peer range"),
+            ("empty_out_of_bounds", track(b"", [(port, 0, 1, now)]), "range exceeds file size"),
         ]
         for name, body, expected in cases:
             state.body = body
@@ -429,17 +439,20 @@ def test_missing_ranges_and_metadata(binary: str, root: pathlib.Path) -> None:
             assert not (shared / "sample.bin").exists()
             assert (download_dir / "cache" / "sample.bin.track").exists()
             assert not updates(state)
+            assert_clean(shared, recoverable=True)
+        for label, peers in [("empty", []), ("empty_with_seed", [(port, 0, 0, now)])]:
+            state.body = track(b"", peers)
+            state.requests.clear()
+            empty_dir = root / label
+            shared = configure(empty_dir, tracker.server_address[1])
+            source.requests.clear()
+            output = execute(binary, empty_dir, "download sample.bin.track\nquit\n")
+            assert "download complete:" in output, output
+            assert (shared / "sample.bin").read_bytes() == b""
+            assert not (empty_dir / "cache" / "sample.bin.track").exists()
+            assert len(updates(state)) == 1 and b" 0 0 " in updates(state)[0]
+            assert not source.requests
             assert_clean(shared)
-        state.body = track(b"", [])
-        state.requests.clear()
-        empty_dir = root / "empty"
-        shared = configure(empty_dir, tracker.server_address[1])
-        output = execute(binary, empty_dir, "download sample.bin.track\nquit\n")
-        assert "download complete:" in output, output
-        assert (shared / "sample.bin").read_bytes() == b""
-        assert not (empty_dir / "cache" / "sample.bin.track").exists()
-        assert not updates(state)
-        assert_clean(shared)
     print("PASS missing ranges, expired peers, unsafe metadata, and empty files")
 
 
@@ -505,7 +518,7 @@ def test_segment_callback(harness: str, root: pathlib.Path) -> None:
         assert result.returncode == 1 and "segment completion callback failed" in result.stdout
         assert not (rejected_shared / "sample.bin").exists()
         assert (reject_dir / "cache" / "sample.bin.track").exists()
-        assert_clean(rejected_shared)
+        assert_clean(rejected_shared, recoverable=True)
     print("PASS segment callback receives readable, nonoverlapping ranges and can stop a download")
 
 
@@ -525,7 +538,7 @@ def main() -> None:
         test_missing_ranges_and_metadata(binary, root)
         test_no_partial_advertisement(binary, root)
         test_segment_callback(harness, root)
-    print("NOTE environment: one Linux host using a mock tracker")
+    print(f"NOTE environment: one {platform.system()} host using a mock tracker")
 
 
 if __name__ == "__main__":

@@ -30,3 +30,18 @@ If the team selects a different framing or inclusive end offset, update `peer/in
 
 The downloader expects `Filename:`, `Filesize:`, and `MD5:` fields, an optional `Description:` field, and peer lines formatted as `IPv4:port:start:end:timestamp`. It treats the range end as exclusive and the timestamp as Unix seconds. A peer is eligible for twice the peer's configured update interval, with up to five minutes of future clock skew. The newest eligible peer is tried first; if all candidates fail or expire, the downloader refreshes the verified metadata and retains completed ranges in memory. The actual tracker format and expiry policy still require agreement with Persons 1 and 2.
 
+## Refresh and recovery
+
+An empty file may have `[0,0)` peer rows; nonempty files may not have empty
+ranges. Empty files still require whole-file MD5 verification, cache cleanup,
+and a zero-length completion update.
+
+Verified metadata is refreshed at the configured interval using a monotonic
+timer, including while older requests are in flight. An immutable peer-list
+snapshot remains alive until those workers finish. Filename/size/MD5 changes
+are rejected during an attempt. Received ranges are durably journaled beneath
+the private `.downloads` directory and rechecked on restart. Cached unfinished
+downloads resume on startup and retry periodically. Only files that pass the
+final whole-file MD5 are published or advertised; local chunk hashes are for
+checkpoint integrity and do not authenticate incomplete remote content.
+

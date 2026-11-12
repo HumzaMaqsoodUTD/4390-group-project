@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,13 +24,22 @@ typedef struct {
     pthread_mutex_t mutex;
     pthread_cond_t condition;
     int stopping;
+    unsigned active_downloads;
 } updater_t;
 
-static volatile sig_atomic_t interrupted = 0;
+typedef struct {
+    updater_t *updater;
+    char track_name[256];
+} recovery_job_t;
+
+static void run_download(const peer_config_t *config, const char *track_name, const char *label);
+
+static atomic_int interrupted;
 
 static void handle_signal(int signal_number) {
     (void)signal_number;
-    interrupted = 1;
+    atomic_store(&interrupted, 1);
+    download_request_stop();
 }
 
 static int routed_local_ip(const peer_config_t *config, char ip[INET_ADDRSTRLEN],
@@ -99,7 +109,7 @@ static void update_complete_seed_files(updater_t *updater) {
         struct stat status;
         if (!is_safe_basename(entry->d_name) ||
             join_path(path, sizeof(path), updater->config.shared_dir, entry->d_name) != 0 ||
-            stat(path, &status) != 0 || !S_ISREG(status.st_mode)) {
+            lstat(path, &status) != 0 || !S_ISREG(status.st_mode)) {
             continue;
         }
         (void)send_update_for_file(&updater->config, entry->d_name,
@@ -108,21 +118,71 @@ static void update_complete_seed_files(updater_t *updater) {
     closedir(directory);
 }
 
+static void *recover_download(void *opaque) {
+    recovery_job_t *job = opaque;
+    updater_t *updater = job->updater;
+    run_download(&updater->config, job->track_name, "resume");
+    free(job);
+    pthread_mutex_lock(&updater->mutex);
+    updater->active_downloads--;
+    pthread_cond_broadcast(&updater->condition);
+    pthread_mutex_unlock(&updater->mutex);
+    return NULL;
+}
+
+static void resume_incomplete_downloads(updater_t *updater) {
+    DIR *directory = opendir(updater->config.cache_dir);
+    struct dirent *entry;
+    if (directory == NULL) return;
+    while ((entry = readdir(directory)) != NULL) {
+        size_t length = strlen(entry->d_name);
+        recovery_job_t *job;
+        pthread_t thread;
+        if (length <= 6 || length > 255 || !is_safe_basename(entry->d_name) ||
+            strcmp(entry->d_name + length - 6, ".track") != 0) continue;
+        job = malloc(sizeof(*job));
+        if (job == NULL) break;
+        job->updater = updater;
+        strcpy(job->track_name, entry->d_name);
+        pthread_mutex_lock(&updater->mutex);
+        if (updater->stopping || updater->active_downloads >= 8) {
+            pthread_mutex_unlock(&updater->mutex);
+            free(job);
+            break;
+        }
+        updater->active_downloads++;
+        pthread_mutex_unlock(&updater->mutex);
+        if (pthread_create(&thread, NULL, recover_download, job) != 0) {
+            pthread_mutex_lock(&updater->mutex);
+            updater->active_downloads--;
+            pthread_mutex_unlock(&updater->mutex);
+            free(job);
+        } else {
+            pthread_detach(thread);
+        }
+    }
+    closedir(directory);
+}
+
 static void *updater_loop(void *opaque) {
     updater_t *updater = opaque;
+    resume_incomplete_downloads(updater);
     pthread_mutex_lock(&updater->mutex);
     while (!updater->stopping) {
         struct timespec wake;
         int wait_result;
-        clock_gettime(CLOCK_REALTIME, &wake);
+        clock_gettime(CLOCK_MONOTONIC, &wake);
         wake.tv_sec += updater->config.update_interval;
-        wait_result = pthread_cond_timedwait(&updater->condition, &updater->mutex, &wake);
+        do {
+            wait_result = monotonic_condition_wait(&updater->condition, &updater->mutex, &wake);
+        } while (!updater->stopping && wait_result == 0);
         if (updater->stopping) {
             break;
         }
         if (wait_result == ETIMEDOUT) {
             pthread_mutex_unlock(&updater->mutex);
             update_complete_seed_files(updater);
+            resume_incomplete_downloads(updater);
             pthread_mutex_lock(&updater->mutex);
         }
     }
@@ -133,20 +193,31 @@ static void *updater_loop(void *opaque) {
 static int updater_start(updater_t *updater, const peer_config_t *config) {
     memset(updater, 0, sizeof(*updater));
     updater->config = *config;
-    if (pthread_mutex_init(&updater->mutex, NULL) != 0 ||
-        pthread_cond_init(&updater->condition, NULL) != 0 ||
-        pthread_create(&updater->thread, NULL, updater_loop, updater) != 0) {
+    if (pthread_mutex_init(&updater->mutex, NULL) != 0) return -1;
+    if (monotonic_condition_init(&updater->condition) != 0) {
+        pthread_mutex_destroy(&updater->mutex);
+        return -1;
+    }
+    if (pthread_create(&updater->thread, NULL, updater_loop, updater) != 0) {
+        pthread_cond_destroy(&updater->condition);
+        pthread_mutex_destroy(&updater->mutex);
         return -1;
     }
     return 0;
 }
 
 static void updater_stop(updater_t *updater) {
+    download_request_stop();
     pthread_mutex_lock(&updater->mutex);
     updater->stopping = 1;
     pthread_cond_signal(&updater->condition);
     pthread_mutex_unlock(&updater->mutex);
     pthread_join(updater->thread, NULL);
+    pthread_mutex_lock(&updater->mutex);
+    while (updater->active_downloads != 0) {
+        pthread_cond_wait(&updater->condition, &updater->mutex);
+    }
+    pthread_mutex_unlock(&updater->mutex);
     pthread_cond_destroy(&updater->condition);
     pthread_mutex_destroy(&updater->mutex);
 }
@@ -240,11 +311,12 @@ static void run_download(const peer_config_t *config, const char *track_name,
                          const char *label) {
     char error[512];
     download_result_t result;
-    if (download_file(config, track_name, NULL, NULL, &result,
-                      error, sizeof(error)) != 0) {
+    int status = download_file(config, track_name, NULL, NULL, &result, error, sizeof(error));
+    if (status == 1) {
+        if (strcmp(label, "resume") != 0) printf("%s\n", error);
+    } else if (status != 0) {
         fprintf(stderr, "%s failed: %s\n", label, error);
-    } else if (result.size > 0 &&
-               send_update_for_file(config, result.filename, result.size,
+    } else if (send_update_for_file(config, result.filename, result.size,
                                     "completed") != 0) {
         fprintf(stderr, "download completed; tracker update will be retried periodically\n");
     }
@@ -253,7 +325,7 @@ static void run_download(const peer_config_t *config, const char *track_name,
 static void cli_loop(const peer_config_t *config) {
     char line[2048];
     print_help();
-    while (!interrupted) {
+    while (!atomic_load(&interrupted)) {
         char *command;
         fputs("peer> ", stdout);
         fflush(stdout);

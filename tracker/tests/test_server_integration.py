@@ -198,6 +198,23 @@ def run(tracker_binary, peer_binary):
             assert check_get(request(tracker_port, b"<GET sample.bin.track>\n")) == before_restart
             assert request(tracker_port, b"<REQ LIST>\n").startswith(b"<REP LIST 1>\n")
             print("PASS real server peer expiry on UPDATE and persistent metadata after restart")
+
+            empty_md5 = hashlib.md5(b"").hexdigest()
+            empty_create = f"<createtracker empty.bin 0 empty {empty_md5} 127.0.0.1 {seed_port}>\n".encode()
+            assert request(tracker_port, empty_create) == b"<createtracker succ>\n"
+            empty_root = root / "empty_receiver"
+            configure(empty_root, tracker_port)
+            empty_result = subprocess.run([peer_binary, "--config-dir", str(empty_root)],
+                                          input="GET empty.bin.track\nquit\n", text=True,
+                                          capture_output=True, timeout=15)
+            empty_output = empty_result.stdout + empty_result.stderr
+            assert empty_result.returncode == 0 and "download complete:" in empty_output, empty_output
+            assert (empty_root / "shared/empty.bin").read_bytes() == b""
+            assert not (empty_root / "cache/empty.bin.track").exists()
+            assert "completed reply: <updatetracker empty.bin succ>" in empty_output
+            assert sum(line.startswith("127.0.0.1:") for line in
+                       (metadata_dir / "empty.bin.track").read_text().splitlines()) == 2
+            print("PASS empty file: real [0,0) seed metadata, verified zero-byte publish, cache cleanup and update")
         finally:
             if seed is not None and seed.poll() is None:
                 try:

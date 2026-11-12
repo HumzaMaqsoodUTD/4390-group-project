@@ -8,6 +8,8 @@ docs/qa_report/
 *.tmp
 .DS_Store
 __pycache__/
+*.dSYM/
+.downloads/
 tracker/build/
 tracker/libtracker.a
 

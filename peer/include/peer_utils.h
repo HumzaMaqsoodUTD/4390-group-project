@@ -4,6 +4,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <pthread.h>
+#include <time.h>
+
+int monotonic_condition_init(pthread_cond_t *condition);
+int monotonic_condition_wait(pthread_cond_t *condition, pthread_mutex_t *mutex,
+                             const struct timespec *deadline);
 
 int send_all(int fd, const void *buffer, size_t length);
 ssize_t recv_line_limited(int fd, char *buffer, size_t capacity);

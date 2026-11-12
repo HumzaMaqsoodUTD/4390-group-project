@@ -27,6 +27,18 @@ static void send_invalid(int fd) {
     (void)send_all(fd, PEER_INVALID_REPLY, strlen(PEER_INVALID_REPLY));
 }
 
+static void worker_finished(upload_server_t *server) {
+    pthread_mutex_lock(&server->workers_mutex);
+    server->active_workers--;
+    pthread_cond_signal(&server->workers_finished);
+    pthread_mutex_unlock(&server->workers_mutex);
+}
+
+static void destroy_worker_limit(upload_server_t *server) {
+    pthread_cond_destroy(&server->workers_finished);
+    pthread_mutex_destroy(&server->workers_mutex);
+}
+
 static int read_chunk(int root_fd, const char *filename, uint64_t start, uint64_t end,
                       unsigned char buffer[PEER_MAX_CHUNK], size_t *length_out) {
     struct stat status;
@@ -112,7 +124,7 @@ done:
         close(root_fd);
     }
     close(client_fd);
-    sem_post(&server->worker_slots);
+    worker_finished(server);
     return NULL;
 }
 
@@ -135,14 +147,18 @@ static void *accept_loop(void *opaque) {
             perror("upload accept");
             continue;
         }
-        if (sem_trywait(&server->worker_slots) != 0) {
+        pthread_mutex_lock(&server->workers_mutex);
+        if (server->active_workers >= MAX_UPLOAD_WORKERS) {
+            pthread_mutex_unlock(&server->workers_mutex);
             send_invalid(client_fd);
             close(client_fd);
             continue;
         }
+        server->active_workers++;
+        pthread_mutex_unlock(&server->workers_mutex);
         args = calloc(1, sizeof(*args));
         if (args == NULL) {
-            sem_post(&server->worker_slots);
+            worker_finished(server);
             close(client_fd);
             continue;
         }
@@ -153,7 +169,7 @@ static void *accept_loop(void *opaque) {
             strcpy(args->client_ip, "unknown");
         }
         if (pthread_create(&worker, NULL, upload_worker, args) != 0) {
-            sem_post(&server->worker_slots);
+            worker_finished(server);
             close(client_fd);
             free(args);
             continue;
@@ -176,14 +192,19 @@ int upload_server_start(upload_server_t *server, uint16_t port,
     }
     strcpy(server->shared_dir, shared_dir);
     server->port = port;
-    if (sem_init(&server->worker_slots, 0, MAX_UPLOAD_WORKERS) != 0) {
-        snprintf(error, error_size, "cannot initialize worker limit: %s", strerror(errno));
+    if (pthread_mutex_init(&server->workers_mutex, NULL) != 0) {
+        snprintf(error, error_size, "cannot initialize worker limit");
+        return -1;
+    }
+    if (pthread_cond_init(&server->workers_finished, NULL) != 0) {
+        pthread_mutex_destroy(&server->workers_mutex);
+        snprintf(error, error_size, "cannot initialize worker condition");
         return -1;
     }
     server->listener_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server->listener_fd < 0) {
         snprintf(error, error_size, "cannot create upload socket: %s", strerror(errno));
-        sem_destroy(&server->worker_slots);
+        destroy_worker_limit(server);
         return -1;
     }
     (void)setsockopt(server->listener_fd, SOL_SOCKET, SO_REUSEADDR,
@@ -197,13 +218,13 @@ int upload_server_start(upload_server_t *server, uint16_t port,
         snprintf(error, error_size, "cannot bind upload listener on port %u: %s",
                  (unsigned)port, strerror(errno));
         close(server->listener_fd);
-        sem_destroy(&server->worker_slots);
+        destroy_worker_limit(server);
         return -1;
     }
     if (pthread_create(&server->thread, NULL, accept_loop, server) != 0) {
         snprintf(error, error_size, "cannot start upload listener thread");
         close(server->listener_fd);
-        sem_destroy(&server->worker_slots);
+        destroy_worker_limit(server);
         return -1;
     }
     printf("upload listener ready port=%u shared_dir=%s max_workers=%d\n",
@@ -213,7 +234,6 @@ int upload_server_start(upload_server_t *server, uint16_t port,
 }
 
 void upload_server_stop(upload_server_t *server) {
-    int i;
     if (server->listener_fd < 0) {
         return;
     }
@@ -222,12 +242,10 @@ void upload_server_stop(upload_server_t *server) {
     close(server->listener_fd);
     pthread_join(server->thread, NULL);
     server->listener_fd = -1;
-    for (i = 0; i < MAX_UPLOAD_WORKERS; i++) {
-        while (sem_wait(&server->worker_slots) != 0 && errno == EINTR) {
-        }
+    pthread_mutex_lock(&server->workers_mutex);
+    while (server->active_workers != 0) {
+        pthread_cond_wait(&server->workers_finished, &server->workers_mutex);
     }
-    for (i = 0; i < MAX_UPLOAD_WORKERS; i++) {
-        sem_post(&server->worker_slots);
-    }
-    sem_destroy(&server->worker_slots);
+    pthread_mutex_unlock(&server->workers_mutex);
+    destroy_worker_limit(server);
 }

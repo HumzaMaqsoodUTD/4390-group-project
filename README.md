@@ -11,6 +11,17 @@ make
 make test
 ```
 
+Start the tracker from its directory so it reads `sconfig` (port 39000 and
+metadata directory `torrents` in the supplied example):
+
+```sh
+(cd tracker && ./tracker)
+```
+
+The default build uses the real persistent handlers. Stub replies are confined
+to the networking test executable. Root `make test` includes a real tracker and
+peer transfer test in addition to the separate module tests.
+
 Run a peer with one of the three example configuration directories:
 
 ```sh

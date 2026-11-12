@@ -11,4 +11,5 @@ clean:
 test:
 	$(MAKE) -C tracker test
 	$(MAKE) -C peer test
+	$(MAKE) -C tracker test-integration
 

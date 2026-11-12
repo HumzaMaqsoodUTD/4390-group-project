@@ -9,10 +9,14 @@ endif
 LDLIBS += -pthread
 
 OBJECTS := build/tracker_handlers.o build/peer_utils.o
+NETWORK_TEST_TRACKER := tests/tracker_network_test
 
-.PHONY: all clean test test-unit
+.PHONY: all clean test test-unit test-network test-integration
 
-all: libtracker.a
+all: tracker libtracker.a
+
+tracker: src/tracker.c libtracker.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< libtracker.a -o $@ $(LDLIBS)
 
 build:
 	mkdir -p build
@@ -39,11 +43,21 @@ build/tracker_client_bridge.o: ../peer/src/tracker_client.c ../peer/include/trac
 build/peer_client_bridge: tests/peer_client_bridge.c build/tracker_client_bridge.o $(OBJECTS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/peer_client_bridge.c build/tracker_client_bridge.o $(OBJECTS) -o $@ $(LDLIBS)
 
-test: build/libtracker_test.so build/peer_client_probe build/peer_client_bridge
+$(NETWORK_TEST_TRACKER): src/tracker.c tests/handlers_stub.c build/peer_utils.o include/tracker_handlers.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) src/tracker.c tests/handlers_stub.c build/peer_utils.o -o $@ $(LDLIBS)
+
+test-network: $(NETWORK_TEST_TRACKER)
+	python3 tests/test_connections.py ./$(NETWORK_TEST_TRACKER)
+
+test: build/libtracker_test.so build/peer_client_probe build/peer_client_bridge test-network
 	python3 tests/test_handlers.py ./build/libtracker_test.so ./build/peer_client_probe
+
+test-integration: tracker
+	$(MAKE) -C ../peer
+	python3 tests/test_server_integration.py ./tracker ../peer/peer
 
 test-unit: build/libtracker_test.so build/peer_client_probe build/peer_client_bridge
 	python3 tests/test_handlers.py ./build/libtracker_test.so ./build/peer_client_probe --unit-only
 
 clean:
-	rm -rf build libtracker.a
+	rm -rf build libtracker.a tracker $(NETWORK_TEST_TRACKER)

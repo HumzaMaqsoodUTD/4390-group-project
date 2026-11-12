@@ -1,21 +1,31 @@
-# Person 2: tracker commands and metadata
+# Threaded tracker server and persistent metadata
 
 This module implements `createtracker`, `updatetracker`, `REQ LIST`, and
 `GET filename.track` in C with POSIX threads and files. It builds as
-`libtracker.a`. It does not implement the tracker listener, configuration
-loader, or worker lifecycle; those are Person 1's responsibilities. The current
-repository has no production tracker server to attach it to yet.
+`libtracker.a`, linked into Person 1's `tracker` executable. The server reads
+the port and metadata directory from `sconfig`, creates the directory if needed,
+and hands each TCP connection to a detached pthread worker.
 
 ## Build and test
 
 ```sh
 make -C tracker
 make -C tracker test
+(cd tracker && ./tracker)
 ```
 
 `make` and `make test` at the repository root also include this module and the
-existing Person 3 peer. The complete peer targets Linux. The Person 2 module
-and its tests also build on macOS.
+Person 3/4 peer. The complete peer targets Linux. The tracker and its module
+tests also build on macOS. `make -C tracker test-integration` builds the peer
+and exercises the actual server, store, and peer implementations together.
+
+The first two lines of `sconfig` are the listening port and metadata directory.
+Relative directory paths resolve from the tracker's working directory. The
+server binds all local IPv4 interfaces. Requests may arrive in fragments;
+CRLF is normalized to LF and the complete normalized frame is limited to 2,048
+bytes. Each connection carries one command and closes after its reply. Socket
+read/write inactivity timeouts are five seconds. Invalid transport frames
+receive `<fail>\n`. Test-only `DEV-STUB` replies are not used in production.
 
 When the environment prohibits binding listening sockets, run:
 
@@ -27,9 +37,13 @@ This explicitly skips only the TCP test. It still runs the C handler/storage
 tests and exercises Person 3's unchanged `tracker_client.c` over local socket
 pairs, including LIST parsing, GET framing, MD5 verification, and atomic cache
 creation. The full suite adds a loopback TCP fixture and the same peer client.
-Both network adapters are tests, not the team's production tracker server.
+Those two adapters remain tests; `test-integration` separately exercises the
+production threaded server and real peer processes.
 
-## Person 1 integration
+## Server/module interface
+
+The integrated server already follows this interface. Networking-only tests
+use `tests/handlers_stub.c`; the normal executable links `src/tracker_handlers.c`.
 
 Include `tracker/include/tracker_handlers.h`, link `tracker/libtracker.a` with
 `-pthread`, and create one store from the torrents-directory value read from
@@ -62,13 +76,13 @@ close(client_fd);
 ```
 
 `send_all` is available in `peer/include/peer_utils.h` and is linked into the
-archive from the existing shared utility implementation. The worker must set
-socket timeouts and the server should ignore `SIGPIPE`, as Person 3's peer does.
+archive from the existing shared utility implementation. The worker sets
+socket timeouts and the server ignores `SIGPIPE`, as Person 3's peer does.
 The dispatcher never reads from, sends to, or closes sockets. Receive TCP frames
 in a loop, not with a single `read`, and enforce `TRACKER_REQUEST_LIMIT` (2,048
 bytes). Each connection carries one command and must close after the reply.
 
-If Person 1 already dispatches commands, call `handleCreateTracker`,
+Alternative callers can use `handleCreateTracker`,
 `handleUpdateTracker`, `handleList`, or `handleGetTracker` instead; all accept
 the same full-frame arguments and return the same allocated response.
 Return value `0` means a reply was built, including protocol error replies.
@@ -122,7 +136,7 @@ they do not guarantee directory-entry durability after sudden power loss.
 
 - The assignment does not define LIST/GET failure frames. This module returns
   `<REP LIST fail>\n` and `<REP GET fail>\n`; malformed/unknown frames receive
-  `<unknown fail>\n`. Confirm these extensions with Person 1. Person 3's client
+  `<unknown fail>\n`. Transport-level malformed frames receive `<fail>\n`. Person 3's client
   reports them as unsuccessful responses without caching metadata.
 - Ranges use exclusive end offsets, matching the existing peer. Empty ranges
   are rejected except for an empty file. Only IPv4 endpoints are supported,
@@ -137,19 +151,27 @@ they do not guarantee directory-entry durability after sudden power loss.
   stored timestamps or remove rows. No background expiration thread is included.
 - The peer listing is an availability advertisement, not proof that a remote
   peer actually possesses the file. MD5 is used as required by the assignment.
+- The store supports zero-byte files with `[0,0)` seed rows. The current Person 4
+  downloader rejects zero-length peer rows, so automatic empty-file transfers
+  require a downloader follow-up. Nonempty full transfers are covered below.
 
 ## Verified here
 
-On November 11, 2026, the module built on macOS with warnings treated as errors.
-`make -C tracker test-unit` passed 11 tests; the TCP-only test was explicitly
-skipped. Coverage includes all four named handlers, persistence, metadata GET
-checksums, sorted/repeated LIST, optional descriptions, empty files, expiry,
-multi-range refresh, malformed requests, corrupt metadata, symlink/FIFO
-rejection, failed writes, 32 competing creates, and 64 concurrent updates with
-interleaved reads. The existing peer client verified and cached metadata over
-local socket pairs.
+On November 11, 2026, the native macOS tracker built with warnings treated as
+errors and passed all 12 handler tests, including the previously skipped TCP
+test. Four networking test groups also passed. The full existing peer suite
+passed with the external Mac semaphore adapter used during review; production
+peer sources still target Linux.
 
-The full TCP test was attempted but the environment rejected listener binding
-with `Operation not permitted`. Testing against Person 1's production server,
-Linux runtime execution, and the two-machine demo remain unverified. This work
-does not establish a complete file transfer or update the team's progress report.
+`test-integration` passed with the real Person 1 server, Person 2 store, and
+Person 3/4 peers: manual CREATE/UPDATE/LIST, verified metadata GET, two concurrent
+full downloads with matching MD5 and completion updates, cache cleanup,
+2,048-byte/CRLF framing, 32 competing TCP creates, 64 TCP updates with concurrent
+GETs, peer expiry, and persistence across server restart. Slow GET readers no
+longer block unrelated LIST/UPDATE because socket writes occur outside the
+store lock. The same production-server integration tests passed with ASan/UBSan
+and TSan instrumentation, without sanitizer diagnostics.
+
+These are single-host loopback results, not two-machine evidence. A native
+Linux run, physical two-machine demo, partial-download recovery, and the team's
+progress-report update remain outstanding.

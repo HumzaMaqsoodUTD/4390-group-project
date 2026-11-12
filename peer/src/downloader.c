@@ -1,4 +1,5 @@
 #include "downloader.h"
+#include "download_state.h"
 #include "peer_protocol.h"
 #include "peer_utils.h"
 #include "tracker_client.h"
@@ -72,7 +73,7 @@ typedef struct {
     pthread_mutex_t mutex;
     pthread_cond_t changed;
     unsigned active_workers;
-    int journal_fd;
+    download_state_t persistent_state;
     download_segment_callback_t segment_complete;
     void *callback_context;
 } download_context_t;
@@ -424,117 +425,71 @@ static int record_completed(download_context_t *context, uint64_t start, uint64_
     return 0;
 }
 
-static int write_file_all(int fd, const void *bytes, size_t length) {
-    const unsigned char *cursor = bytes;
-    while (length != 0) {
-        ssize_t count = write(fd, cursor, length);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return -1;
-        cursor += count;
-        length -= (size_t)count;
-    }
-    return 0;
-}
-
-/* Data reaches disk before its range is committed to the append-only journal.
- * Restart rechecks each recorded chunk, so torn/missing data is downloaded again. */
-static int persist_range(download_context_t *context, uint64_t start, uint64_t end,
-                         const unsigned char *data) {
-    char digest[33], line[128];
-    int length;
-    md5_bytes(data, (size_t)(end - start), digest);
-    length = snprintf(line, sizeof(line), "%" PRIu64 " %" PRIu64 " %s\n", start, end, digest);
-    if (length < 0 || (size_t)length >= sizeof(line) || fsync(context->file_fd) != 0 ||
-        write_file_all(context->journal_fd, line, (size_t)length) != 0 ||
-        fsync(context->journal_fd) != 0) return -1;
-    return 0;
-}
-
+/* Person 5 owns the journal format and verifies staged ranges. The scheduler
+ * merges those ranges before assigning any new work. */
 static int load_progress(download_context_t *context, const char *path,
                          char *error, size_t error_size) {
+    download_range_t *ranges = NULL;
+    size_t count = 0, i;
     const download_metadata_t *metadata = context->metadata;
-    char header[384], line[384];
-    struct stat status;
-    FILE *journal;
-    off_t good_offset;
-    int length = snprintf(header, sizeof(header), "P2P1 %s %" PRIu64 " %s\n",
-                          metadata->filename, metadata->size, metadata->md5);
-    if (length < 0 || (size_t)length >= sizeof(header)) return -1;
-    context->journal_fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
-    if (context->journal_fd < 0 || fstat(context->journal_fd, &status) != 0 ||
-        !S_ISREG(status.st_mode)) goto io_error;
-    if (status.st_size == 0) {
-        if (ftruncate(context->file_fd, 0) != 0 ||
-            write_file_all(context->journal_fd, header, (size_t)length) != 0 ||
-            fsync(context->journal_fd) != 0) goto io_error;
-        return 0;
-    }
-    {
-        int copy_fd = dup(context->journal_fd);
-        if (copy_fd < 0) goto io_error;
-        journal = fdopen(copy_fd, "r");
-        if (journal == NULL) {
-            close(copy_fd);
-            goto io_error;
+    int status = loadDownloadState(&context->persistent_state, path, context->file_fd,
+                                    metadata->size, metadata->md5, &ranges, &count,
+                                    error, error_size);
+    if (status == DOWNLOAD_STATE_RESTART_REQUIRED) {
+        if (unlink(path) != 0) {
+            snprintf(error, error_size, "cannot reset old download state: %s", strerror(errno));
+            return -1;
         }
-    }
-    if (fgets(line, sizeof(line), journal) == NULL || strcmp(line, header) != 0) {
-        fclose(journal);
-        /* No trustworthy association remains between the bytes and this
-         * metadata identity. Restart only the hidden partial file. */
-        if (ftruncate(context->file_fd, 0) != 0 || ftruncate(context->journal_fd, 0) != 0 ||
-            write_file_all(context->journal_fd, header, (size_t)length) != 0 ||
-            fsync(context->journal_fd) != 0) goto io_error;
+        status = loadDownloadState(&context->persistent_state, path, context->file_fd,
+                                    metadata->size, metadata->md5, &ranges, &count,
+                                    error, error_size);
         printf("restarting %s: checkpoint identity is unavailable or changed\n", metadata->filename);
         fflush(stdout);
-        return 0;
     }
-    good_offset = ftello(journal);
-    while (fgets(line, sizeof(line), journal) != NULL) {
-        char *save = NULL;
-        char *start_text, *end_text, *digest;
-        uint64_t start, end;
-        unsigned char data[PEER_MAX_CHUNK];
-        char actual[33];
-        size_t have = 0;
-        if (strchr(line, '\n') == NULL) break;
-        start_text = strtok_r(line, " \n", &save);
-        end_text = strtok_r(NULL, " \n", &save);
-        digest = strtok_r(NULL, " \n", &save);
-        if (!start_text || !end_text || !digest || strtok_r(NULL, " \n", &save) ||
-            parse_number(start_text, &start) != 0 || parse_number(end_text, &end) != 0 ||
-            start >= end || end > metadata->size || end - start > PEER_MAX_CHUNK ||
-            strlen(digest) != 32) break;
-        good_offset = ftello(journal);
-        while (have < (size_t)(end - start)) {
-            ssize_t count = pread(context->file_fd, data + have,
-                                  (size_t)(end - start) - have, (off_t)(start + have));
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) break;
-            have += (size_t)count;
-        }
-        if (have != (size_t)(end - start)) continue;
-        md5_bytes(data, have, actual);
-        if (strcmp(actual, digest) != 0) continue;
-        if (record_completed(context, start, end) != 0) {
-            fclose(journal);
-            goto io_error;
+    if (status != 0) return -1;
+    if (count == 0 && ftruncate(context->file_fd, 0) != 0) {
+        free(ranges);
+        snprintf(error, error_size, "cannot reset untrusted partial data: %s", strerror(errno));
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        if (record_completed(context, ranges[i].start, ranges[i].end) != 0) {
+            free(ranges);
+            snprintf(error, error_size, "cannot restore completed download ranges");
+            return -1;
         }
     }
-    if (ferror(journal)) {
-        fclose(journal);
-        goto io_error;
-    }
-    fclose(journal);
-    if (good_offset < 0 || ftruncate(context->journal_fd, good_offset) != 0) goto io_error;
+    free(ranges);
     if (context->completed_bytes != 0) {
         printf("resuming %s: %" PRIu64 " durable bytes\n", metadata->filename, context->completed_bytes);
         fflush(stdout);
     }
     return 0;
-io_error:
-    snprintf(error, error_size, "cannot load durable download progress: %s", strerror(errno));
-    return -1;
+}
+
+/* Preserve Person 5 checkpoints created before hash-based path names. Stop
+ * the old peer before upgrading; normal peer port binding enforces this. */
+static int migrate_legacy_progress(const char *directory, const download_metadata_t *metadata,
+                                   const char *part_path, const char *state_path,
+                                   char *error, size_t error_size) {
+    const char *targets[2] = {part_path, state_path};
+    const char *suffixes[2] = {"part", "state"};
+    size_t i;
+    for (i = 0; i < 2; i++) {
+        struct stat existing;
+        char legacy[PATH_MAX];
+        int length;
+        if (lstat(targets[i], &existing) == 0) continue;
+        length = snprintf(legacy, sizeof(legacy), "%s/%s.%s.%s", directory,
+                           metadata->filename, metadata->md5, suffixes[i]);
+        if (length < 0 || (size_t)length >= sizeof(legacy) ||
+            lstat(legacy, &existing) != 0 || !S_ISREG(existing.st_mode)) continue;
+        if (link(legacy, targets[i]) != 0 || unlink(legacy) != 0) {
+            snprintf(error, error_size, "cannot migrate saved download: %s", strerror(errno));
+            return -1;
+        }
+    }
+    return 0;
 }
 
 static void *download_worker(void *opaque) {
@@ -637,14 +592,14 @@ static void *download_worker(void *opaque) {
             snprintf(context->error, sizeof(context->error),
                      "segment completion callback failed");
         }
-        if (context->failure != DOWNLOAD_FATAL && record_completed(context, start, end) != 0) {
-            context->failure = DOWNLOAD_FATAL;
-            snprintf(context->error, sizeof(context->error),
-                     "out of memory recording completed ranges");
-        }
-        if (context->failure != DOWNLOAD_FATAL && persist_range(context, start, end, data) != 0) {
+        if (context->failure != DOWNLOAD_FATAL &&
+            markSegmentComplete(&context->persistent_state, context->file_fd, start, end) != 0) {
             context->failure = DOWNLOAD_FATAL;
             snprintf(context->error, sizeof(context->error), "cannot persist completed download range");
+        }
+        if (context->failure != DOWNLOAD_FATAL && record_completed(context, start, end) != 0) {
+            context->failure = DOWNLOAD_FATAL;
+            snprintf(context->error, sizeof(context->error), "out of memory recording completed ranges");
         }
         pthread_mutex_unlock(&context->mutex);
     }
@@ -711,7 +666,7 @@ int download_file(const peer_config_t *config, const char *track_name,
     int fd = -1, lock_fd = -1, status = -1;
     int mutex_ready = 0, condition_ready = 0, discard_progress = 0;
     struct stat existing;
-    context.journal_fd = -1;
+    context.persistent_state.fd = -1;
 
     if (!safe_token(track_name)) {
         snprintf(error, error_size, "download requires a safe tracker filename");
@@ -749,6 +704,7 @@ int download_file(const peer_config_t *config, const char *track_name,
         read_metadata(track_path, &metadata, error, error_size) != 0) goto done;
     if (join_path(final_path, sizeof(final_path), config->shared_dir, metadata.filename) != 0)
         goto path_error;
+    if (migrate_legacy_progress(temp_dir, &metadata, temp_path, state_path, error, error_size) != 0) goto done;
     if (lstat(final_path, &existing) == 0) {
         /* Recognize verified existing files, including the publish/cleanup crash window. */
         if (S_ISREG(existing.st_mode) &&
@@ -831,6 +787,34 @@ int download_file(const peer_config_t *config, const char *track_name,
             refresh_status = refresh_metadata(config, track_name, track_path, &metadata,
                                                 &refreshed, refresh_error, sizeof(refresh_error));
         }
+        /* Keep refreshing on later ticks too if a slow request spans several
+         * intervals. Only the controller owns these pending snapshots. */
+        while (timed_refresh && refresh_status == 0) {
+            int refresh_again;
+            clock_gettime(CLOCK_MONOTONIC, &deadline);
+            deadline.tv_sec += config->update_interval;
+            pthread_mutex_lock(&context.mutex);
+            while (context.active_workers != 0 && context.failure != DOWNLOAD_FATAL &&
+                   !atomic_load(&stop_requested)) {
+                int waited = monotonic_condition_wait(&context.changed, &context.mutex, &deadline);
+                if (waited == ETIMEDOUT) break;
+                if (waited != 0) {
+                    context.failure = DOWNLOAD_FATAL;
+                    snprintf(context.error, sizeof(context.error), "download timer failed");
+                }
+            }
+            refresh_again = context.active_workers != 0 && context.failure != DOWNLOAD_FATAL &&
+                            !atomic_load(&stop_requested);
+            pthread_mutex_unlock(&context.mutex);
+            if (!refresh_again) break;
+            {
+                download_metadata_t next = {0};
+                refresh_status = refresh_metadata(config, track_name, track_path, &metadata,
+                                                   &next, refresh_error, sizeof(refresh_error));
+                free(refreshed.peers);
+                refreshed = next;
+            }
+        }
         for (i = 0; i < worker_count; i++) pthread_join(workers[i], NULL);
         if (context.failure == DOWNLOAD_FATAL || atomic_load(&stop_requested)) {
             free(refreshed.peers);
@@ -893,7 +877,7 @@ done:
     if (condition_ready) pthread_cond_destroy(&context.changed);
     if (mutex_ready) pthread_mutex_destroy(&context.mutex);
     free(context.completed);
-    if (context.journal_fd >= 0) close(context.journal_fd);
+    closeDownloadState(&context.persistent_state);
     if (fd >= 0) close(fd);
     if (status == 0 || discard_progress) {
         unlink(temp_path);

@@ -16,3 +16,7 @@ tracker/libtracker.a
 /tracker/tracker
 /tracker/tests/tracker_network_test
 /tracker/torrents/
+
+peer/tests/download_state_test
+*.part
+*.state

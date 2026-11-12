@@ -1,6 +1,6 @@
 # Empty-file, refresh, and recovery validation
 
-Implemented against main `6cfef32` (Persons 1–4 integrated).
+Implemented against main `6cfef32` and reconciled with `a7a5e60`, which added Person 5's recovery module. The downloader uses Person 5's journal API and preserves its existing `P2PSTATE1`/FNV-1a format.
 
 ## Behavior
 
@@ -39,7 +39,7 @@ full transfers, metadata checksums, cache cleanup, and restart persistence.
 GET, no re-fetch of durable ranges, a damaged saved chunk, a torn journal tail,
 an invalid journal header, graceful SIGTERM/resume, refresh during blocked
 requests, periodic retry after a source becomes available, and exclusion of
-symlinks from availability updates.
+symlinks from availability updates. A legacy-checkpoint integration test verifies migration without downloading saved bytes again, and Person 5's C unit test covers missing ranges, corruption, torn tails, identity mismatch, and special-file rejection.
 
 ASan/UBSan and TSan builds of the peer/downloader callback harness and real
 tracker run the peer and production integration suites. Recovery tests inspect

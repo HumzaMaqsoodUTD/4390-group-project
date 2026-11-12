@@ -130,7 +130,7 @@ def test_timer_refresh(binary, root):
                 process.stdin.write("GET sample.bin.track\n")
                 process.stdin.flush()
                 assert source.requested.wait(5)
-                wait_for(lambda: state.get_count >= 2, "no timed GET while chunks were still blocked", timeout=2.5)
+                wait_for(lambda: state.get_count >= 3, "refresh did not repeat across two blocked intervals", timeout=2.8)
                 assert not (shared / "sample.bin").exists()
                 assert not updates(state)
                 gate.set()
@@ -193,6 +193,41 @@ def test_symlinks_not_advertised(binary, root):
     print("PASS periodic availability updates exclude symlinks to unverified data")
 
 
+def test_person5_legacy_checkpoint(binary, root):
+    data = bytes(range(256)) * 32
+    digest = hashlib.md5(data).hexdigest()
+    state = TrackerState()
+    source = SourceState(data, 0, len(data), delay=0)
+    with running_server(TrackerHandler, state) as tracker, \
+         running_server(SourceHandler, source) as server:
+        state.body = track(data, [(server.server_address[1], 0, len(data), int(time.time()))])
+        config = root / "legacy"
+        shared = configure(config, tracker.server_address[1])
+        (config / "cache").mkdir()
+        (config / "cache/sample.bin.track").write_bytes(state.body)
+        staging = shared / ".downloads"
+        staging.mkdir()
+        part = staging / f"sample.bin.{digest}.part"
+        journal = staging / f"sample.bin.{digest}.state"
+        part.write_bytes(data[:1024])
+        value = 14695981039346656037
+        for byte in data[:1024]:
+            value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
+        journal.write_text(f"P2PSTATE1 {len(data)} {digest}\n0 1024 {value:016x}\n")
+        with (config / "peer.log").open("w") as output:
+            process = start(binary, config, output)
+            try:
+                wait_for(lambda: (shared / "sample.bin").exists(), "legacy checkpoint did not resume")
+                stop(process)
+                assert (shared / "sample.bin").read_bytes() == data
+                assert source.requests and all(start >= 1024 for start, _ in source.requests)
+                assert not part.exists() and not journal.exists()
+                check_diagnostics(config / "peer.log")
+            finally:
+                stop(process)
+    print("PASS Person 5's existing journal and staging filenames migrate without re-fetching saved bytes")
+
+
 if __name__ == "__main__":
     binary = str(pathlib.Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(prefix="peer_recovery_") as name:
@@ -204,3 +239,4 @@ if __name__ == "__main__":
         test_timer_refresh(binary, root)
         test_periodic_retry(binary, root)
         test_symlinks_not_advertised(binary, root)
+        test_person5_legacy_checkpoint(binary, root)

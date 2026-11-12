@@ -1,4 +1,5 @@
 #include "downloader.h"
+#include "download_state.h"
 #include "peer_protocol.h"
 #include "peer_utils.h"
 #include "tracker_client.h"
@@ -61,6 +62,7 @@ typedef struct {
     int failure;
     char error[512];
     pthread_mutex_t mutex;
+    download_state_t *persistent_state;
     download_segment_callback_t segment_complete;
     void *callback_context;
 } download_context_t;
@@ -495,6 +497,11 @@ static void *download_worker(void *opaque) {
             snprintf(context->error, sizeof(context->error),
                      "segment completion callback failed");
         }
+        if (context->failure != DOWNLOAD_FATAL && context->persistent_state != NULL &&
+            markSegmentComplete(context->persistent_state, context->file_fd, start, end) != 0) {
+            context->failure = DOWNLOAD_FATAL;
+            snprintf(context->error, sizeof(context->error), "cannot persist completed segment");
+        }
         if (context->failure != DOWNLOAD_FATAL && record_completed(context, start, end) != 0) {
             context->failure = DOWNLOAD_FATAL;
             snprintf(context->error, sizeof(context->error),
@@ -511,6 +518,11 @@ int download_file(const peer_config_t *config, const char *track_name,
     char track_path[PATH_MAX];
     char temp_dir[PATH_MAX];
     char temp_path[PATH_MAX];
+    char state_path[PATH_MAX];
+    download_state_t state;
+    download_range_t *recovered = NULL;
+    size_t recovered_count = 0;
+    int state_ready = 0;
     char refresh_dir[PATH_MAX];
     char refresh_path[PATH_MAX];
     char final_path[PATH_MAX];
@@ -543,10 +555,12 @@ int download_file(const peer_config_t *config, const char *track_name,
     if (read_metadata(track_path, &metadata, error, error_size) != 0) {
         return -1;
     }
+    state.fd = -1;
     if (join_path(final_path, sizeof(final_path), config->shared_dir,
                   metadata.filename) != 0 ||
         join_path(temp_dir, sizeof(temp_dir), config->shared_dir, ".downloads") != 0 ||
-        join_path(temp_path, sizeof(temp_path), temp_dir, "download-XXXXXX") != 0) {
+        snprintf(temp_path, sizeof(temp_path), "%s/%s.%s.part", temp_dir, metadata.filename, metadata.md5) >= (int)sizeof(temp_path) ||
+        snprintf(state_path, sizeof(state_path), "%s/%s.%s.state", temp_dir, metadata.filename, metadata.md5) >= (int)sizeof(state_path)) {
         snprintf(error, error_size, "download path is too long");
         goto done;
     }
@@ -565,22 +579,32 @@ int download_file(const peer_config_t *config, const char *track_name,
         snprintf(error, error_size, "download staging path must be a directory");
         goto done;
     }
-    fd = mkstemp(temp_path);
+    fd = open(temp_path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     if (fd < 0) {
         snprintf(error, error_size, "cannot create temporary download: %s", strerror(errno));
         goto done;
     }
+    if (loadDownloadState(&state, state_path, fd, metadata.size, metadata.md5,
+                          &recovered, &recovered_count, error, error_size) != 0) goto done;
+    state_ready = 1;
     memset(&context, 0, sizeof(context));
     context.metadata = &metadata;
     context.max_age = config->update_interval * 2U;
     context.file_fd = fd;
     context.segment_complete = segment_complete;
+    context.persistent_state = &state;
     context.callback_context = callback_context;
     if (pthread_mutex_init(&context.mutex, NULL) != 0) {
         snprintf(error, error_size, "cannot initialize download lock");
         goto done;
     }
     mutex_ready = 1;
+    for (i = 0; i < recovered_count; ++i) {
+        if (record_completed(&context, recovered[i].start, recovered[i].end) != 0) {
+            snprintf(error, error_size, "cannot restore completed ranges"); goto done;
+        }
+    }
+    if (recovered_count) printf("restored %zu persisted segments\n", recovered_count);
     while (metadata.size > 0) {
         uint64_t before = context.completed_bytes;
         download_metadata_t refreshed;
@@ -678,6 +702,8 @@ int download_file(const peer_config_t *config, const char *track_name,
         fprintf(stderr, "download completed but cannot remove cached tracker: %s\n",
                 strerror(errno));
     }
+    removeDownloadState(&state);
+    state_ready = 0;
     if (result != NULL) {
         strcpy(result->filename, metadata.filename);
         result->size = metadata.size;
@@ -686,6 +712,8 @@ int download_file(const peer_config_t *config, const char *track_name,
            final_path, metadata.size, actual_md5);
     status = 0;
 done:
+    free(recovered);
+    if (state_ready) closeDownloadState(&state);
     if (refresh_ready) {
         unlink(refresh_path);
         rmdir(refresh_dir);
@@ -696,7 +724,7 @@ done:
     }
     if (fd >= 0) {
         close(fd);
-        unlink(temp_path);
+        if (status == 0) unlink(temp_path);
     }
     free(metadata.peers);
     return status;

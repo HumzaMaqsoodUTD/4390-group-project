@@ -126,6 +126,26 @@ def atomic_json(path: Path, data: dict) -> None:
     temporary.replace(path)
 
 
+class FailureEvidence:
+    """Turn an in-progress manifest into durable failed evidence on any exit error."""
+
+    def __init__(self, path: Path, evidence: dict) -> None:
+        self.path = path
+        self.evidence = evidence
+
+    def __enter__(self) -> "FailureEvidence":
+        return self
+
+    def __exit__(self, exception_type, exception, traceback) -> bool:
+        del exception_type, traceback
+        if exception is not None:
+            self.evidence["status"] = "failed"
+            self.evidence["error"] = str(exception) or exception.__class__.__name__
+            self.evidence["completed_utc"] = utc_now()
+            atomic_json(self.path, self.evidence)
+        return False
+
+
 def file_md5(path: Path) -> str:
     digest = hashlib.md5()
     with path.open("rb") as stream:
@@ -358,7 +378,7 @@ def run_machine_a(args: argparse.Namespace) -> None:
     timeline = Timeline()
     processes: list[ManagedProcess] = []
     seeds: list[ManagedProcess] = []
-    with socket.socket() as listener:
+    with FailureEvidence(evidence_path, evidence), socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((args.host_ip, args.control_port))
         listener.listen(1)

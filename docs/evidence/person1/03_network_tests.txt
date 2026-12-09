@@ -1,0 +1,8 @@
+macOS terminal transcript excerpt
+
+$ make -C tracker test-network
+python3 tests/test_connections.py ./tests/tracker_network_test
+PASS all four command routes
+PASS 40 requests while a separate connection holds a split command open
+PASS malformed, unterminated, and oversized requests
+PASS early disconnect, idle timeout, and subsequent request

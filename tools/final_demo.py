@@ -171,8 +171,8 @@ class Timeline:
     def __init__(self) -> None:
         self.start: float | None = None
 
-    def begin(self) -> None:
-        self.start = time.monotonic()
+    def begin(self, already_elapsed: float = 0.0) -> None:
+        self.start = time.monotonic() - already_elapsed
 
     def elapsed(self) -> float | None:
         return None if self.start is None else time.monotonic() - self.start
@@ -380,6 +380,7 @@ def run_machine_a(args: argparse.Namespace) -> None:
                                            hello.get("development_same_host")))):
                 raise RuntimeError("Machine B must be a distinct physical computer")
             evidence["machine_b"] = hello
+            timeline.begin()
             tracker = ManagedProcess(
                 "Tracker", [str(REPO / "tracker" / "tracker"), str(tracker_root / "sconfig")],
                 root / "tracker.log", timeline, stdin=False,
@@ -414,13 +415,13 @@ def run_machine_a(args: argparse.Namespace) -> None:
                 seeds[1].wait_for(f"<updatetracker {large.name} succ>")
                 seeds[0].send("REQ LIST")
                 seeds[0].wait_for("<REP LIST 2>")
-                timeline.begin()
                 session = {
                     "type": "START", "machine_id": evidence["machine_id"],
                     "host_ip": args.host_ip, "tracker_port": args.tracker_port,
                     "peer_base": args.machine_b_peer_base,
                     "update_interval": args.update_interval,
                     "wave1_at": args.wave1_at, "wave2_at": args.wave2_at,
+                    "elapsed_at_start": timeline.elapsed(),
                     "minimum_large_seconds": args.minimum_large_seconds,
                     "wave2_delay_ms": args.wave2_delay_ms,
                     "files": {key: value.__dict__ for key, value in files.items()},
@@ -505,7 +506,7 @@ def run_machine_b(args: argparse.Namespace) -> None:
                     (session.get("machine_id") == evidence["machine_id"] and
                      not args.development_same_host)):
                 raise RuntimeError("invalid Machine A session")
-            timeline.begin()
+            timeline.begin(float(session.get("elapsed_at_start", 0.0)))
             files = {key: DemoFile(**value) for key, value in session["files"].items()}
             evidence["session"] = session
             atomic_json(evidence_path, evidence)
@@ -523,13 +524,15 @@ def run_machine_b(args: argparse.Namespace) -> None:
                 )
                 processes.append(peer)
                 wait_port("127.0.0.1", int(session["peer_base"]) + number - 3)
-                command_time = time.monotonic()
                 peer.send(
                     "REQ LIST",
                     f"GET {files['small'].name}.track",
                     f"GET {files['large'].name}.track",
                 )
-                receivers[number] = (peer, peer_root, command_time)
+                large_started = peer.wait_for(
+                    "download started:", files["large"].name, timeout=15
+                )
+                receivers[number] = (peer, peer_root, large_started)
 
             timeline.sleep_until(float(session["wave1_at"]))
             print(f"[{timeline.stamp()}] Starting Peers 3-8", flush=True)
@@ -554,11 +557,11 @@ def run_machine_b(args: argparse.Namespace) -> None:
             durations = {}
             deadline = float(session["minimum_large_seconds"]) + 120.0
             for number in range(9, 14):
-                peer, peer_root, command_time = receivers[number]
+                peer, peer_root, large_started = receivers[number]
                 completed_at = peer.wait_for(
                     "download complete:", files["large"].name, timeout=deadline
                 )
-                duration = completed_at - command_time
+                duration = completed_at - large_started
                 if duration < float(session["minimum_large_seconds"]):
                     raise RuntimeError(
                         f"Peer{number} large download was only {duration:.2f}s; "
@@ -567,7 +570,7 @@ def run_machine_b(args: argparse.Namespace) -> None:
                 durations[f"peer{number}"] = duration
                 wave2_verified[f"peer{number}"] = verify_receiver_files(peer_root, files)
             evidence.update(
-                status="passed", completed_utc=utc_now(),
+                status="awaiting-machine-a-ack",
                 wave1_verified=wave1_verified, wave2_verified=wave2_verified,
                 large_download_seconds=durations,
                 seed_stop_confirmation=stopped,
@@ -581,7 +584,10 @@ def run_machine_b(args: argparse.Namespace) -> None:
             acknowledgement = receive_json(control)
             if acknowledgement.get("status") != "passed":
                 raise RuntimeError("Machine A did not accept the completed demonstration")
+            evidence.update(status="passed", completed_utc=utc_now())
+            atomic_json(evidence_path, evidence)
     except Exception as error:
+        evidence["status"] = "failed"
         evidence["error"] = str(error)
         evidence["completed_utc"] = utc_now()
         atomic_json(evidence_path, evidence)

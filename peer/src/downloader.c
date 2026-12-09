@@ -752,6 +752,9 @@ int download_file(const peer_config_t *config, const char *track_name,
     }
     condition_ready = 1;
     if (load_progress(&context, state_path, error, error_size) != 0) goto done;
+    printf("download started: %s (%" PRIu64 " bytes)\n",
+           metadata.filename, metadata.size);
+    fflush(stdout);
     while (context.completed_bytes < metadata.size) {
         uint64_t before = context.completed_bytes;
         download_metadata_t refreshed = {0};

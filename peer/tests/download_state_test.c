@@ -23,6 +23,14 @@ int main(void) {
     assert(markSegmentComplete(&state, fd, 0, 4) == 0);
     closeDownloadState(&state);
     {
+        int state_fd = open(path, O_RDONLY);
+        assert(state_fd >= 0);
+        assert(downloadRangeAvailable(state_fd, fd, 0, 4) == 1);
+        assert(downloadRangeAvailable(state_fd, fd, 0, 8) == 0);
+        assert(downloadRangeAvailable(state_fd, fd, 4, 8) == 0);
+        close(state_fd);
+    }
+    {
         int tail = open(path, O_WRONLY | O_APPEND);
         assert(tail >= 0 && write(tail, "torn-tail", 9) == 9);
         close(tail);
@@ -35,6 +43,12 @@ int main(void) {
     assert(markSegmentComplete(&state, fd, 4, 8) == 0);
     assert(saveDownloadState(&state) == 0);
     closeDownloadState(&state);
+    {
+        int state_fd = open(path, O_RDONLY);
+        assert(state_fd >= 0);
+        assert(downloadRangeAvailable(state_fd, fd, 0, 8) == 1);
+        close(state_fd);
+    }
     assert(loadDownloadState(&state, path, fd, 8, md5, &ranges, &count, err, sizeof(err)) == 0);
     assert(count == 2 && getMissingSegments(ranges, count, 8, missing, 4) == 0);
     free(ranges); ranges = NULL;

@@ -41,15 +41,15 @@ Metadata refresh runs at the configured update interval, even while chunk reques
 
 ## Restart recovery
 
-Partial data and an append-only journal live in `shared/.downloads`; they are not exposed by the upload server or advertised to the tracker. Each completed range's bytes are synced before its offset and Person 5's FNV-1a integrity hash are committed and synced to the journal. Startup rechecks those bytes and schedules only missing or damaged ranges. The existing `P2PSTATE1` journal format is preserved, and older filename/MD5-based checkpoint paths migrate automatically. A torn journal tail is trimmed. An unusable header or a different metadata identity discards the untrusted hidden partial data and starts that file again. The final whole-file MD5 is always required before publication; checksum failure invalidates the partial progress.
+Partial data and an append-only journal live in `shared/.downloads`. Each completed range's bytes are synced before its offset and FNV-1a integrity hash are committed and synced to the journal. Startup rechecks those bytes and schedules only missing or damaged ranges. The upload server serves a requested partial range only when the journal proves that the entire range is durably present and unchanged. The CLI coalesces these committed ranges and advertises contiguous 64 KiB segments with `updatetracker`, allowing later peers to download from peers that are still receiving the file. The existing `P2PSTATE1` journal format is preserved, and older filename/MD5-based checkpoint paths migrate automatically. A torn journal tail is trimmed. An unusable header or a different metadata identity discards the untrusted hidden partial data and starts that file again. The final whole-file MD5 is always required before publication; checksum failure invalidates the partial progress.
 
 The peer scans cached trackers on startup and at each configured interval, with up to eight background download jobs. Per-file locks prevent a CLI request or another recovery job from writing the same state concurrently. `Ctrl-C`/termination requests stop after current socket operations and preserve committed progress. Stable `.lock` files may remain after success; partial data and journals are removed after verified publication. These tests cover process interruption and restart, not sudden hardware power-loss durability.
 
-The optional `download_file` segment callback remains serialized and may arrive out of order. It receives the staging descriptor and a newly received range, valid during the callback; nonzero aborts the attempt. Restored ranges are not replayed through the callback. Local checkpoint checksums detect disk changes but do not authenticate individual remote segments. Only final verified files are shared; partial-file serving remains outside this implementation. Return code `1` means another job already owns this download; `0` means complete and `-1` means failure with progress retained when usable.
+The optional `download_file` segment callback remains serialized and may arrive out of order. It runs only after the new range is durably journaled and receives the staging descriptor and range, valid during the callback; nonzero aborts the attempt. Restored ranges are not replayed through the callback. Local checkpoint checksums detect disk changes but do not authenticate individual remote segments. Return code `1` means another job already owns this download; `0` means complete and `-1` means failure with progress retained when usable.
 
 ## Configuration
 
-`clientThreadConfig.cfg` has tracker port, tracker address, and update interval on three lines. An interval of `0` selects the 900-second default. `serverThreadConfig.cfg` has peer listener port and shared-directory name on two lines. Relative shared paths resolve from the selected config directory; verified tracker files are written atomically under its `cache` directory.
+`clientThreadConfig.cfg` has tracker port, tracker address, and update interval on three lines. An interval of `0` selects the 900-second default. `serverThreadConfig.cfg` has peer listener port and shared-directory name on two lines. Optional `transferConfig.cfg` contains a per-chunk delay in milliseconds; it defaults to zero and is used by the final-demo runner to make the large transfer visibly last at least 80 seconds. Relative shared paths resolve from the selected config directory; verified tracker files are written atomically under its `cache` directory.
 
 Three collision-free local examples are under `configs/peer1`, `configs/peer2`, and `configs/peer3`. They use loopback only as an explicitly local example. Replace the tracker address with a reachable LAN address for the two-machine demonstration.
 
@@ -75,7 +75,7 @@ python3 peer/tests/smoke_peer_upload.py PEER_IP PEER_PORT sample.bin 0 1024 --ou
 4. Compare `md5sum` output on both machines.
 5. Start two smoke clients at once to show concurrent worker threads.
 
-The current automated evidence is single-host loopback testing. Do not mark the two-machine steps passed until the team performs and captures them.
+The automated suite includes a two-network-namespace rehearsal, but it is not physical evidence. Do not mark the two-machine steps passed until the team performs and captures them on two computers.
 
 [The two-machine launcher](../docs/TWO_MACHINE_DEMO.md) prepares isolated configurations,
 captures the four CLI commands, verifies both a binary and empty file, and rejects

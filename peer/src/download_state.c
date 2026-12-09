@@ -9,6 +9,16 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
+static int compare_ranges(const void *left, const void *right) {
+    const download_range_t *a = left;
+    const download_range_t *b = right;
+    if (a->start < b->start) return -1;
+    if (a->start > b->start) return 1;
+    if (a->end < b->end) return -1;
+    if (a->end > b->end) return 1;
+    return 0;
+}
+
 /* Preserve Person 5's P2PSTATE1/FNV-1a journal format. These hashes detect
  * accidental checkpoint changes; final whole-file MD5 remains authoritative. */
 static int chunk_hash(int fd, uint64_t start, uint64_t end, uint64_t *hash) {
@@ -160,4 +170,64 @@ size_t getMissingSegments(const download_range_t *ranges, size_t count,
         ++found; pos = next;
     }
     return found;
+}
+
+int downloadRangeAvailable(int state_fd, int data_fd, uint64_t start, uint64_t end) {
+    struct stat state_status, data_status;
+    FILE *stream = NULL;
+    download_range_t *ranges = NULL;
+    size_t count = 0, capacity = 0, i;
+    uint64_t size, cursor;
+    char md5[64], line[256], extra;
+    int copy = -1, available = 0;
+    if (state_fd < 0 || data_fd < 0 || start >= end ||
+        fstat(state_fd, &state_status) != 0 || !S_ISREG(state_status.st_mode) ||
+        fstat(data_fd, &data_status) != 0 || !S_ISREG(data_status.st_mode)) return 0;
+    copy = dup(state_fd);
+    if (copy < 0 || lseek(copy, 0, SEEK_SET) < 0 || (stream = fdopen(copy, "r")) == NULL) {
+        if (copy >= 0) close(copy);
+        return 0;
+    }
+    copy = -1;
+    if (!fgets(line, sizeof(line), stream) ||
+        sscanf(line, "P2PSTATE1 %" SCNu64 " %63s %c", &size, md5, &extra) != 2 ||
+        strlen(md5) != 32 || end > size || end > (uint64_t)data_status.st_size) goto done;
+    for (i = 0; i < 32; i++) if (!isxdigit((unsigned char)md5[i])) goto done;
+    while (fgets(line, sizeof(line), stream)) {
+        uint64_t range_start, range_end, expected, actual;
+        char *save = NULL, *start_text, *end_text, *hash_text;
+        download_range_t *grown;
+        if (!strchr(line, '\n')) continue;
+        start_text = strtok_r(line, " \t\r\n", &save);
+        end_text = strtok_r(NULL, " \t\r\n", &save);
+        hash_text = strtok_r(NULL, " \t\r\n", &save);
+        if (!start_text || !end_text || !hash_text || strtok_r(NULL, " \t\r\n", &save) ||
+            number(start_text, 10, &range_start) != 0 ||
+            number(end_text, 10, &range_end) != 0 ||
+            number(hash_text, 16, &expected) != 0 || range_start >= range_end ||
+            range_end > size || range_end <= start || range_start >= end) continue;
+        if (chunk_hash(data_fd, range_start, range_end, &actual) != 0 || actual != expected)
+            continue;
+        if (count == capacity) {
+            size_t next = capacity ? capacity * 2U : 8U;
+            if (next < capacity || next > SIZE_MAX / sizeof(*ranges)) goto done;
+            grown = realloc(ranges, next * sizeof(*ranges));
+            if (!grown) goto done;
+            ranges = grown;
+            capacity = next;
+        }
+        ranges[count++] = (download_range_t){range_start, range_end};
+    }
+    if (ferror(stream) || count == 0) goto done;
+    qsort(ranges, count, sizeof(*ranges), compare_ranges);
+    cursor = start;
+    for (i = 0; i < count && cursor < end; i++) {
+        if (ranges[i].start > cursor) break;
+        if (ranges[i].end > cursor) cursor = ranges[i].end;
+    }
+    available = cursor >= end;
+done:
+    if (stream) fclose(stream);
+    free(ranges);
+    return available;
 }

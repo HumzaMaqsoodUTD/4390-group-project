@@ -34,7 +34,10 @@ Before a cross-machine demo, replace `127.0.0.1` in each `clientThreadConfig.cfg
 In the receiving peer, run `GET filename.track` to retrieve tracker metadata and download the named file. See [peer/README.md](peer/README.md) for metadata assumptions, file verification, and integration details.
 
 Incomplete downloads resume automatically on startup and retry at the configured
-update interval. Empty files are supported. See [docs/RECOVERY_VALIDATION.md](docs/RECOVERY_VALIDATION.md)
-for verification and [docs/TWO_MACHINE_DEMO.md](docs/TWO_MACHINE_DEMO.md) for the
-two-computer launcher. Physical two-machine execution remains pending a second host.
+update interval. Durably verified partial segments are advertised and may be served
+to other peers, and empty files are supported. See
+[docs/RECOVERY_VALIDATION.md](docs/RECOVERY_VALIDATION.md) for recovery verification,
+[docs/TWO_MACHINE_DEMO.md](docs/TWO_MACHINE_DEMO.md) for the four-command transfer,
+and [docs/FINAL_DEMO.md](docs/FINAL_DEMO.md) for the synchronized two-Mac,
+thirteen-peer final demonstration.
 

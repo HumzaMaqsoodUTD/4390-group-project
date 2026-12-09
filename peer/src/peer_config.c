@@ -64,16 +64,20 @@ int peer_config_load(peer_config_t *config, const char *config_dir,
                      char *error, size_t error_size) {
     char client_path[PATH_MAX];
     char server_path[PATH_MAX];
+    char transfer_path[PATH_MAX];
     char client[3][PATH_MAX];
     char server[2][PATH_MAX];
     char *end = NULL;
     unsigned long interval;
+    unsigned long delay;
 
     memset(config, 0, sizeof(*config));
     if (join_path(client_path, sizeof(client_path), config_dir,
                   "clientThreadConfig.cfg") != 0 ||
         join_path(server_path, sizeof(server_path), config_dir,
-                  "serverThreadConfig.cfg") != 0) {
+                  "serverThreadConfig.cfg") != 0 ||
+        join_path(transfer_path, sizeof(transfer_path), config_dir,
+                  "transferConfig.cfg") != 0) {
         snprintf(error, error_size, "configuration path is too long");
         return -1;
     }
@@ -98,6 +102,40 @@ int peer_config_load(peer_config_t *config, const char *config_dir,
         return -1;
     }
     config->update_interval = interval == 0 ? 900U : (unsigned)interval;
+
+    /* Optional demo/test pacing. Production peers omit this file and run at
+     * full speed. Keeping the delay in a separate configuration file preserves
+     * the assignment-defined three-line client and two-line server formats. */
+    {
+        FILE *transfer = fopen(transfer_path, "r");
+        char line[64], extra[64];
+        if (transfer != NULL) {
+            char *value;
+            if (fgets(line, sizeof(line), transfer) == NULL ||
+                strchr(line, '\n') == NULL ||
+                fgets(extra, sizeof(extra), transfer) != NULL) {
+                fclose(transfer);
+                snprintf(error, error_size,
+                         "%s requires exactly one delay line", transfer_path);
+                return -1;
+            }
+            fclose(transfer);
+            value = trim(line);
+            errno = 0;
+            end = NULL;
+            delay = strtoul(value, &end, 10);
+            if (errno != 0 || end == value || *end != '\0' || delay > 60000UL) {
+                snprintf(error, error_size,
+                         "download delay must be 0..60000 milliseconds");
+                return -1;
+            }
+            config->download_delay_ms = (unsigned)delay;
+        } else if (errno != ENOENT) {
+            snprintf(error, error_size, "cannot open %s: %s",
+                     transfer_path, strerror(errno));
+            return -1;
+        }
+    }
 
     if (server[1][0] == '/') {
         if (strlen(server[1]) >= sizeof(config->shared_dir)) {

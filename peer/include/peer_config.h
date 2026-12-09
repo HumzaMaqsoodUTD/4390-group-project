@@ -9,6 +9,7 @@ typedef struct {
     char tracker_host[256];
     uint16_t tracker_port;
     unsigned update_interval;
+    unsigned download_delay_ms;
     uint16_t listen_port;
     char shared_dir[PATH_MAX];
     char cache_dir[PATH_MAX];

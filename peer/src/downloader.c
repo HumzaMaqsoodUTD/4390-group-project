@@ -62,6 +62,7 @@ typedef struct {
 typedef struct {
     const download_metadata_t *metadata;
     unsigned max_age;
+    unsigned delay_ms;
     int file_fd;
     uint64_t next_offset;
     uint64_t completed_bytes;
@@ -585,13 +586,6 @@ static void *download_worker(void *opaque) {
             break;
         }
         pthread_mutex_lock(&context->mutex);
-        if (context->failure != DOWNLOAD_FATAL && context->segment_complete != NULL &&
-            context->segment_complete(context->callback_context, context->file_fd,
-                                      start, end) != 0) {
-            context->failure = DOWNLOAD_FATAL;
-            snprintf(context->error, sizeof(context->error),
-                     "segment completion callback failed");
-        }
         if (context->failure != DOWNLOAD_FATAL &&
             markSegmentComplete(&context->persistent_state, context->file_fd, start, end) != 0) {
             context->failure = DOWNLOAD_FATAL;
@@ -601,7 +595,23 @@ static void *download_worker(void *opaque) {
             context->failure = DOWNLOAD_FATAL;
             snprintf(context->error, sizeof(context->error), "out of memory recording completed ranges");
         }
+        if (context->failure != DOWNLOAD_FATAL && context->segment_complete != NULL &&
+            context->segment_complete(context->callback_context, context->file_fd,
+                                      start, end) != 0) {
+            context->failure = DOWNLOAD_FATAL;
+            snprintf(context->error, sizeof(context->error),
+                     "segment completion callback failed");
+        }
         pthread_mutex_unlock(&context->mutex);
+        if (context->delay_ms != 0) {
+            struct timespec pause = {
+                .tv_sec = context->delay_ms / 1000U,
+                .tv_nsec = (long)(context->delay_ms % 1000U) * 1000000L
+            };
+            while (nanosleep(&pause, &pause) != 0 && errno == EINTR &&
+                   !atomic_load(&stop_requested)) {
+            }
+        }
     }
     pthread_mutex_lock(&context->mutex);
     context->active_workers--;
@@ -727,6 +737,7 @@ int download_file(const peer_config_t *config, const char *track_name,
     }
     context.metadata = &metadata;
     context.max_age = config->update_interval * 2U;
+    context.delay_ms = config->download_delay_ms;
     context.file_fd = fd;
     context.segment_complete = segment_complete;
     context.callback_context = callback_context;

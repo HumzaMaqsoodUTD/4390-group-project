@@ -1,4 +1,5 @@
 #include "upload_server.h"
+#include "download_state.h"
 #include "peer_protocol.h"
 #include "peer_utils.h"
 
@@ -39,23 +40,13 @@ static void destroy_worker_limit(upload_server_t *server) {
     pthread_mutex_destroy(&server->workers_mutex);
 }
 
-static int read_chunk(int root_fd, const char *filename, uint64_t start, uint64_t end,
-                      unsigned char buffer[PEER_MAX_CHUNK], size_t *length_out) {
+static int read_open_file(int file_fd, uint64_t start, uint64_t end,
+                          unsigned char buffer[PEER_MAX_CHUNK], size_t *length_out) {
     struct stat status;
     size_t wanted;
     size_t have = 0;
-    int file_fd;
-    if (!is_safe_basename(filename) || end <= start ||
-        end - start > PEER_MAX_CHUNK || start > (uint64_t)INT64_MAX) {
-        return -1;
-    }
-    file_fd = openat(root_fd, filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (file_fd < 0) {
-        return -1;
-    }
     if (fstat(file_fd, &status) != 0 || !S_ISREG(status.st_mode) ||
         end > (uint64_t)status.st_size) {
-        close(file_fd);
         return -1;
     }
     wanted = (size_t)(end - start);
@@ -66,14 +57,47 @@ static int read_chunk(int root_fd, const char *filename, uint64_t start, uint64_
             continue;
         }
         if (count <= 0) {
-            close(file_fd);
             return -1;
         }
         have += (size_t)count;
     }
-    close(file_fd);
     *length_out = have;
     return 0;
+}
+
+static int read_chunk(int root_fd, const char *filename, uint64_t start, uint64_t end,
+                      unsigned char buffer[PEER_MAX_CHUNK], size_t *length_out) {
+    int file_fd = -1, downloads_fd = -1, state_fd = -1;
+    char tracker_name[300], key[33], part_name[40], state_name[40];
+    int status = -1;
+    if (!is_safe_basename(filename) || end <= start ||
+        end - start > PEER_MAX_CHUNK || start > (uint64_t)INT64_MAX) return -1;
+    file_fd = openat(root_fd, filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (file_fd >= 0) {
+        status = read_open_file(file_fd, start, end, buffer, length_out);
+        close(file_fd);
+        return status;
+    }
+    if (snprintf(tracker_name, sizeof(tracker_name), "%s.track", filename) >=
+        (int)sizeof(tracker_name)) return -1;
+    md5_bytes((const unsigned char *)tracker_name, strlen(tracker_name), key);
+    snprintf(part_name, sizeof(part_name), "%s.part", key);
+    snprintf(state_name, sizeof(state_name), "%s.state", key);
+    downloads_fd = openat(root_fd, ".downloads",
+                          O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (downloads_fd < 0) goto done;
+    file_fd = openat(downloads_fd, part_name,
+                     O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    state_fd = openat(downloads_fd, state_name,
+                      O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (file_fd < 0 || state_fd < 0 ||
+        !downloadRangeAvailable(state_fd, file_fd, start, end)) goto done;
+    status = read_open_file(file_fd, start, end, buffer, length_out);
+done:
+    if (state_fd >= 0) close(state_fd);
+    if (file_fd >= 0) close(file_fd);
+    if (downloads_fd >= 0) close(downloads_fd);
+    return status;
 }
 
 static void *upload_worker(void *opaque) {

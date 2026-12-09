@@ -25,4 +25,7 @@ void removeDownloadState(download_state_t *state);
 void closeDownloadState(download_state_t *state);
 size_t getMissingSegments(const download_range_t *ranges, size_t count,
                           uint64_t size, download_range_t *missing, size_t capacity);
+/* Read-only check used by the upload server. Returns 1 only when the journal
+ * contains verified durable bytes covering the complete requested range. */
+int downloadRangeAvailable(int state_fd, int data_fd, uint64_t start, uint64_t end);
 #endif

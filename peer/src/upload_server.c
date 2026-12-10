@@ -16,7 +16,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define MAX_UPLOAD_WORKERS 32
 
 typedef struct {
     upload_server_t *server;
@@ -172,7 +171,7 @@ static void *accept_loop(void *opaque) {
             continue;
         }
         pthread_mutex_lock(&server->workers_mutex);
-        if (server->active_workers >= MAX_UPLOAD_WORKERS) {
+        if (server->active_workers >= server->worker_limit) {
             pthread_mutex_unlock(&server->workers_mutex);
             send_invalid(client_fd);
             close(client_fd);
@@ -204,7 +203,7 @@ static void *accept_loop(void *opaque) {
 }
 
 int upload_server_start(upload_server_t *server, uint16_t port,
-                        const char *shared_dir, char *error, size_t error_size) {
+                        const char *shared_dir, unsigned worker_limit, char *error, size_t error_size) {
     struct sockaddr_in address;
     int enabled = 1;
     memset(server, 0, sizeof(*server));
@@ -216,6 +215,7 @@ int upload_server_start(upload_server_t *server, uint16_t port,
     }
     strcpy(server->shared_dir, shared_dir);
     server->port = port;
+    server->worker_limit = worker_limit;
     if (pthread_mutex_init(&server->workers_mutex, NULL) != 0) {
         snprintf(error, error_size, "cannot initialize worker limit");
         return -1;
@@ -238,7 +238,7 @@ int upload_server_start(upload_server_t *server, uint16_t port,
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons(port);
     if (bind(server->listener_fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
-        listen(server->listener_fd, MAX_UPLOAD_WORKERS) != 0) {
+        listen(server->listener_fd, (int)server->worker_limit) != 0) {
         snprintf(error, error_size, "cannot bind upload listener on port %u: %s",
                  (unsigned)port, strerror(errno));
         close(server->listener_fd);
@@ -251,8 +251,8 @@ int upload_server_start(upload_server_t *server, uint16_t port,
         destroy_worker_limit(server);
         return -1;
     }
-    printf("upload listener ready port=%u shared_dir=%s max_workers=%d\n",
-           (unsigned)port, shared_dir, MAX_UPLOAD_WORKERS);
+    printf("upload listener ready port=%u shared_dir=%s max_workers=%u\n",
+           (unsigned)port, shared_dir, server->worker_limit);
     fflush(stdout);
     return 0;
 }

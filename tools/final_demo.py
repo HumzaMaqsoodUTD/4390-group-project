@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Synchronized two-machine, thirteen-peer CS 4390 final demonstration.
 
-Machine A owns the tracker plus Peer1/Peer2 seeds. Machine B owns Peer3-Peer13.
+Machine A owns only the tracker. Machine B owns all thirteen peers.
 The control connection synchronizes the required 30-second and 90-second waves.
 Only successful integrity and timing checks write a passed evidence manifest.
 """
@@ -13,8 +13,10 @@ from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
+import math
 from pathlib import Path
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -46,37 +48,55 @@ def load_demo_config(path: Path) -> dict:
     except (OSError, json.JSONDecodeError) as error:
         raise SystemExit(f"cannot read demo config {path}: {error}") from error
     required = {
-        "control_port", "tracker_port", "machine_a_peer_base",
+        "control_port", "tracker_port", "seed_peer_base",
         "machine_b_peer_base", "update_interval_seconds", "small_file_name",
         "large_file_name", "small_file_bytes", "large_file_bytes",
         "wave1_at_seconds", "wave2_at_seconds", "minimum_large_seconds",
         "wave2_chunk_delay_ms", "connect_timeout_seconds",
-        "control_timeout_seconds",
+        "control_timeout_seconds", "upload_worker_limit",
     }
     if not isinstance(values, dict):
         raise SystemExit(f"demo config must contain one JSON object: {path}")
     missing = required - values.keys()
     if missing:
         raise SystemExit(f"demo config missing fields: {', '.join(sorted(missing))}")
-    for field in ("control_port", "tracker_port", "machine_a_peer_base",
+    for field in ("control_port", "tracker_port", "seed_peer_base",
                   "machine_b_peer_base"):
         try:
             values[field] = port(str(values[field]))
         except (ValueError, argparse.ArgumentTypeError) as error:
             raise SystemExit(f"invalid {field} in {path}: {error}") from error
-    for field in ("update_interval_seconds", "small_file_bytes", "large_file_bytes",
+    for field in ("upload_worker_limit", "update_interval_seconds", "small_file_bytes", "large_file_bytes",
                   "wave2_chunk_delay_ms"):
-        if not isinstance(values[field], int):
+        if type(values[field]) is not int:
             raise SystemExit(f"{field} in {path} must be an integer")
     for field in ("wave1_at_seconds", "wave2_at_seconds", "minimum_large_seconds",
                   "connect_timeout_seconds", "control_timeout_seconds"):
-        if not isinstance(values[field], (int, float)):
+        if type(values[field]) not in (int, float) or not math.isfinite(values[field]):
             raise SystemExit(f"{field} in {path} must be numeric")
     for field in ("small_file_name", "large_file_name"):
         name = values[field]
         if (not isinstance(name, str) or not name or Path(name).name != name or
-                name in {".", ".."}):
+                name in {".", ".."} or len(name.encode()) > 249 or
+                any(char.isspace() or char in "<>/\\" for char in name)):
             raise SystemExit(f"{field} in {path} must be a plain filename")
+    if not 1 <= values["upload_worker_limit"] <= 1024:
+        raise SystemExit("upload_worker_limit must be 1..1024")
+    if values["small_file_name"] == values["large_file_name"]:
+        raise SystemExit("small and large files must have distinct names")
+    if not 1 <= values["update_interval_seconds"] <= 86400:
+        raise SystemExit("update_interval_seconds must be 1..86400")
+    if not 1 <= values["small_file_bytes"] < values["large_file_bytes"] <= 1073741824:
+        raise SystemExit("file sizes must satisfy 0 < small < large <= 1 GiB")
+    if not 0 < values["wave1_at_seconds"] < values["wave2_at_seconds"]:
+        raise SystemExit("wave timings must satisfy 0 < first < second")
+    if not 0 <= values["wave2_chunk_delay_ms"] <= 60000:
+        raise SystemExit("wave2_chunk_delay_ms must be 0..60000")
+    if values["minimum_large_seconds"] < 0 or min(values["connect_timeout_seconds"], values["control_timeout_seconds"]) <= 0:
+        raise SystemExit("invalid duration or timeout")
+    peer_ports = [values["seed_peer_base"], values["seed_peer_base"] + 1] + list(range(values["machine_b_peer_base"], values["machine_b_peer_base"] + 11))
+    if max(peer_ports) > 65535 or len(set(peer_ports)) != 13 or values["control_port"] == values["tracker_port"]:
+        raise SystemExit("port ranges overlap or exceed 65535")
     return values
 
 
@@ -102,7 +122,7 @@ def machine_id() -> str:
 
 def ipv4(value: str) -> str:
     address = ipaddress.IPv4Address(value)
-    if address.is_loopback or address.is_unspecified or address.is_multicast:
+    if address.is_unspecified or address.is_multicast:
         raise argparse.ArgumentTypeError("use a reachable, non-loopback IPv4 address")
     return str(address)
 
@@ -216,6 +236,7 @@ class ManagedProcess:
         self.timeline = timeline
         self.log_path = log_path
         self.lines: list[tuple[float, str]] = []
+        self.create_command: str | None = None
         self.condition = threading.Condition()
         self.log: TextIO = log_path.open("w", buffering=1)
         self.process = subprocess.Popen(
@@ -236,18 +257,45 @@ class ManagedProcess:
             seen = time.monotonic()
             rendered = f"[{self.timeline.stamp()}] [{self.label}] {text}"
             self.log.write(rendered + "\n")
-            print(rendered, flush=True)
+            visible = self.visible_line(text)
+            if visible:
+                print(visible, flush=True)
             with self.condition:
                 self.lines.append((seen, text))
                 self.condition.notify_all()
         with self.condition:
             self.condition.notify_all()
 
+    def visible_line(self, text: str) -> str | None:
+        """Keep complete diagnostics in logs; display only actual demo events."""
+        if self.label == "Tracker":
+            return f"Tracker: {text}" if "failed" in text.lower() or "error" in text.lower() else None
+        if "<createtracker succ>" in text and self.create_command:
+            return f"{self.label}: {self.create_command}"
+        marker = "download segment: "
+        if marker in text:
+            fields = text.split(marker, 1)[1].split()
+            if len(fields) == 5:
+                start, end, filename, host, port_number = fields
+                return f"{self.label} downloading {start} to {end} bytes of {filename} from {host} {port_number}"
+        if "download complete:" in text:
+            filename = Path(text.split("download complete:", 1)[1].strip().split(" (", 1)[0]).name
+            return f"{self.label}: File {filename} download complete"
+        if any(token in text.lower() for token in ("failed", "error:", "cannot ", "disabled", " ferr>", " fail>")):
+            return f"{self.label}: {text}"
+        return None
+
     def send(self, *commands: str) -> None:
         if self.process.stdin is None:
             raise RuntimeError(f"{self.label} has no command input")
         for command in commands:
-            print(f"[{self.timeline.stamp()}] [{self.label}] COMMAND {command}", flush=True)
+            self.log.write(f"[{self.timeline.stamp()}] [{self.label}] COMMAND {command}\n")
+            if command.startswith("createtracker "):
+                self.create_command = command
+            elif command == "REQ LIST":
+                print(f"{self.label}: LIST", flush=True)
+            elif command.startswith("GET "):
+                print(f"{self.label}: {command}", flush=True)
             self.process.stdin.write(command + "\n")
         self.process.stdin.flush()
 
@@ -289,6 +337,10 @@ class ManagedProcess:
                 self.process.wait(timeout=5)
         self.reader.join(timeout=2)
         self.log.close()
+        if self.process.stdout is not None:
+            self.process.stdout.close()
+        if self.process.stdin is not None:
+            self.process.stdin.close()
 
 
 def write_peer_config(root: Path, tracker_ip: str, tracker_port: int,
@@ -344,138 +396,125 @@ def stop_all(processes: list[ManagedProcess]) -> None:
             print(f"[CLEANUP] {process.label}: {error}", file=sys.stderr)
 
 
+def expected_files(config: dict) -> dict[str, DemoFile]:
+    result = {}
+    for key in ("small", "large"):
+        pattern = hashlib.sha256(f"CS4390-{key}-file".encode()).digest() + bytes(range(256))
+        digest = hashlib.md5()
+        remaining = config[f"{key}_file_bytes"]
+        while remaining:
+            block = pattern[:min(remaining, len(pattern))]
+            digest.update(block)
+            remaining -= len(block)
+        result[key] = DemoFile(config[f"{key}_file_name"], config[f"{key}_file_bytes"], digest.hexdigest())
+    return result
+
+
+def prepare_directory(args: argparse.Namespace, role: str) -> Path:
+    """Resume only an unused preparation belonging to this exact configuration."""
+    root = args.directory.expanduser().resolve()
+    configuration = load_demo_config(args.config)
+    address = args.host_ip if role == "machine-a" else args.machine_a_ip
+    preparation = {"role": role, "tracker_ip": address, "config": configuration}
+    marker = root / "preparation.json"
+    if root.exists():
+        if (not marker.is_file() or json.loads(marker.read_text()) != preparation or
+                (root / f"{role}-evidence.json").exists()):
+            raise RuntimeError(f"{root} is already used or has different settings; choose a new --directory")
+        return root
+    root.mkdir(parents=True)
+    atomic_json(marker, preparation)
+    if role == "machine-a":
+        tracker_root = root / "tracker"
+        tracker_root.mkdir()
+        (tracker_root / "torrents").mkdir()
+        (tracker_root / "sconfig").write_text(f"{args.tracker_port}\n{tracker_root / 'torrents'}\n")
+    else:
+        files = expected_files(configuration)
+        for number in range(1, 14):
+            listen_port = (configuration["seed_peer_base"] + number - 1 if number <= 2 else
+                           configuration["machine_b_peer_base"] + number - 3)
+            peer_root = write_peer_config(root / f"peer{number}", address,
+                                          configuration["tracker_port"], listen_port,
+                                          configuration["update_interval_seconds"],
+                                          configuration["wave2_chunk_delay_ms"] if number >= 9 else 0)
+            (peer_root / "uploadConfig.cfg").write_text(f"{configuration['upload_worker_limit']}\n")
+            if number <= 2:
+                key = "small" if number == 1 else "large"
+                write_fixture(peer_root / "shared" / files[key].name, files[key].size,
+                              f"CS4390-{key}-file".encode())
+    return root
+
+
 def run_machine_a(args: argparse.Namespace) -> None:
-    with socket.socket() as ownership:
-        ownership.bind((args.host_ip, 0))
-    root = new_directory(args.directory)
+    root = prepare_directory(args, "machine-a")
+    torrents = root / "tracker" / "torrents"
+    if any(torrents.iterdir()):
+        raise RuntimeError(f"tracker folder must be empty: {torrents}")
+    print(f"Tracker Mac IP: {args.host_ip}\nEmpty tracker folder: {torrents}", flush=True)
+    if args.prepare_only:
+        print(f"Prepared. Show config with: cat {root / 'tracker/sconfig'}")
+        return
+    if not args.skip_build:
+        build()
     evidence_path = root / "machine-a-evidence.json"
     evidence = {
-        "status": "failed", "role": "machine-a", "started_utc": utc_now(),
+        "status": "running", "role": "machine-a", "started_utc": utc_now(),
         "machine_id": machine_id(), "hostname": platform.node(),
         "platform": platform.platform(), "host_ip": args.host_ip,
         "physical_two_machine": not args.development_same_host,
     }
     atomic_json(evidence_path, evidence)
-    if not args.skip_build:
-        build()
-    tracker_root = root / "tracker"
-    tracker_root.mkdir()
-    torrents = tracker_root / "torrents"
-    torrents.mkdir()
-    (tracker_root / "sconfig").write_text(f"{args.tracker_port}\n{torrents}\n")
-    peer1_root = write_peer_config(root / "peer1", args.host_ip, args.tracker_port,
-                                   args.peer_base, args.update_interval, 0)
-    peer2_root = write_peer_config(root / "peer2", args.host_ip, args.tracker_port,
-                                   args.peer_base + 1, args.update_interval, 0)
-    small_path = peer1_root / "shared" / args.small_name
-    large_path = peer2_root / "shared" / args.large_name
-    write_fixture(small_path, args.small_bytes, b"CS4390-small-file")
-    write_fixture(large_path, args.large_bytes, b"CS4390-large-file")
-    files = {
-        "small": DemoFile(args.small_name, args.small_bytes, file_md5(small_path)),
-        "large": DemoFile(args.large_name, args.large_bytes, file_md5(large_path)),
-    }
     timeline = Timeline()
     processes: list[ManagedProcess] = []
-    seeds: list[ManagedProcess] = []
-    with FailureEvidence(evidence_path, evidence), socket.socket() as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((args.host_ip, args.control_port))
-        listener.listen(1)
-        print(
-            "\nMachine A is prepared. On Machine B run:\n"
-            f"python3 tools/final_demo.py machine-b --machine-a-ip {args.host_ip} "
-            f"--directory /tmp/cs4390-final-b\n\n"
-            f"Waiting on control port {args.host_ip}:{args.control_port} ...",
-            flush=True,
-        )
-        connection, address = listener.accept()
-        with connection:
-            connection.settimeout(args.control_timeout)
-            control = connection.makefile("rw", buffering=1)
-            hello = receive_json(control)
-            same_machine = hello.get("machine_id") == evidence["machine_id"]
-            if (hello.get("type") != "HELLO" or
-                    (same_machine and not (args.development_same_host and
-                                           hello.get("development_same_host")))):
-                raise RuntimeError("Machine B must be a distinct physical computer")
-            evidence["machine_b"] = hello
-            timeline.begin()
-            tracker = ManagedProcess(
-                "Tracker", [str(REPO / "tracker" / "tracker"), str(tracker_root / "sconfig")],
-                root / "tracker.log", timeline, stdin=False,
-            )
-            processes.append(tracker)
-            try:
-                wait_port("127.0.0.1", args.tracker_port)
-                for number, peer_root in ((1, peer1_root), (2, peer2_root)):
-                    peer = ManagedProcess(
-                        f"Peer{number}",
-                        [str(REPO / "peer" / "peer"), "--config-dir", str(peer_root)],
-                        root / f"peer{number}.log", timeline,
-                    )
-                    processes.append(peer)
-                    seeds.append(peer)
-                    wait_port("127.0.0.1", args.peer_base + number - 1)
-                small = files["small"]
-                large = files["large"]
-                seeds[0].send(
-                    f"createtracker {small.name} {small.size} small_demo {small.md5} "
-                    f"{args.host_ip} {args.peer_base}",
-                    f"updatetracker {small.name} 0 {small.size} {args.host_ip} {args.peer_base}",
-                )
-                seeds[1].send(
-                    f"createtracker {large.name} {large.size} large_demo {large.md5} "
-                    f"{args.host_ip} {args.peer_base + 1}",
-                    f"updatetracker {large.name} 0 {large.size} {args.host_ip} {args.peer_base + 1}",
-                )
-                seeds[0].wait_for("<createtracker succ>")
-                seeds[0].wait_for(f"<updatetracker {small.name} succ>")
-                seeds[1].wait_for("<createtracker succ>")
-                seeds[1].wait_for(f"<updatetracker {large.name} succ>")
-                seeds[0].send("REQ LIST")
-                seeds[0].wait_for("<REP LIST 2>")
-                session = {
-                    "type": "START", "machine_id": evidence["machine_id"],
-                    "host_ip": args.host_ip, "tracker_port": args.tracker_port,
-                    "peer_base": args.machine_b_peer_base,
-                    "update_interval": args.update_interval,
-                    "wave1_at": args.wave1_at, "wave2_at": args.wave2_at,
-                    "elapsed_at_start": timeline.elapsed(),
-                    "minimum_large_seconds": args.minimum_large_seconds,
-                    "wave2_delay_ms": args.wave2_delay_ms,
-                    "files": {key: value.__dict__ for key, value in files.items()},
-                }
-                send_json(control, session)
-                evidence.update(session=session, status="running")
-                atomic_json(evidence_path, evidence)
-                seeds_stopped = False
-                while True:
-                    message = receive_json(control)
-                    if message.get("type") == "STOP_SEEDS":
-                        stopped_at = timeline.elapsed()
-                        for seed in seeds:
-                            seed.stop()
-                        seeds.clear()
-                        seeds_stopped = True
-                        evidence["seeds_stopped_at_seconds"] = stopped_at
-                        print(f"[{timeline.stamp()}] Peer1 terminated", flush=True)
-                        print(f"[{timeline.stamp()}] Peer2 terminated", flush=True)
-                        send_json(control, {"type": "SEEDS_STOPPED", "at": stopped_at})
-                    elif message.get("type") == "COMPLETE":
-                        evidence["machine_b_result"] = message
-                        evidence["status"] = "passed" if seeds_stopped and message.get("status") == "passed" else "failed"
-                        evidence["completed_utc"] = utc_now()
-                        atomic_json(evidence_path, evidence)
-                        send_json(control, {"type": "ACK", "status": evidence["status"]})
-                        break
-                    elif message.get("type") == "ABORT":
-                        raise RuntimeError(str(message.get("error", "Machine B aborted")))
-            finally:
-                stop_all(processes)
-    if evidence["status"] != "passed":
-        raise RuntimeError(f"final demo failed; see {evidence_path}")
-    print(f"Final demo passed on Machine A. Evidence: {evidence_path}")
+    with FailureEvidence(evidence_path, evidence):
+        try:
+            with socket.socket() as listener:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind((args.host_ip, args.control_port))
+                listener.listen(1)
+                tracker = ManagedProcess("Tracker", [str(REPO / "tracker/tracker"), str(root / "tracker/sconfig")],
+                                         root / "tracker.log", timeline, stdin=False)
+                processes.append(tracker)
+                wait_port(args.host_ip, args.tracker_port)
+                print(f"Waiting on control port {args.host_ip}:{args.control_port}. Start the peer script on the other Mac.", flush=True)
+                connection, address = listener.accept()
+                with connection, connection.makefile("rw", buffering=1) as control:
+                    connection.settimeout(args.control_timeout)
+                    hello = receive_json(control)
+                    if hello.get("type") != "HELLO" or (hello.get("machine_id") == evidence["machine_id"] and
+                            not (args.development_same_host and hello.get("development_same_host"))):
+                        raise RuntimeError("Machine B must be a distinct physical computer")
+                    evidence["machine_b"] = hello
+                    configuration = load_demo_config(args.config)
+                    if hello.get("config") != configuration:
+                        raise RuntimeError("Both Macs must use the identical final_demo_config.json")
+                    timeline.begin()
+                    send_json(control, {"type": "START", "tracker_ip": args.host_ip,
+                                        "machine_id": evidence["machine_id"], "config": configuration})
+                    while True:
+                        message = receive_json(control)
+                        if message.get("type") == "SEEDED":
+                            expected = sorted(configuration[f"{key}_file_name"] + ".track" for key in ("small", "large"))
+                            actual = sorted(p.name for p in torrents.iterdir())
+                            if actual != expected:
+                                raise RuntimeError(f"unexpected tracker files: {actual}")
+                            print("Tracker created: " + ", ".join(actual), flush=True)
+                            send_json(control, {"type": "TRACKERS_VERIFIED"})
+                        elif message.get("type") == "COMPLETE":
+                            if message.get("status") != "passed":
+                                raise RuntimeError("Peer machine reported a failed run")
+                            evidence.update(status="passed", machine_b_result=message, completed_utc=utc_now())
+                            atomic_json(evidence_path, evidence)
+                            send_json(control, {"type": "ACK", "status": "passed"})
+                            break
+                        elif message.get("type") == "ABORT":
+                            raise RuntimeError(str(message.get("error", "Peer machine aborted")))
+                        else:
+                            raise RuntimeError("Unexpected demo control message")
+        finally:
+            stop_all(processes)
+    print(f"Demo passed. Evidence: {evidence_path}")
 
 
 def verify_receiver_files(peer_root: Path, files: dict[str, DemoFile]) -> dict:
@@ -487,152 +526,175 @@ def verify_receiver_files(peer_root: Path, files: dict[str, DemoFile]) -> dict:
         actual = {"size": path.stat().st_size, "md5": file_md5(path)}
         if actual != {"size": expected.size, "md5": expected.md5}:
             raise RuntimeError(f"integrity failure for {path}: {actual}")
+        if (peer_root / "cache" / (expected.name + ".track")).exists():
+            raise RuntimeError(f"completed tracker cache was not removed: {path}")
         verified[key] = actual
     return verified
 
 
 def run_machine_b(args: argparse.Namespace) -> None:
-    root = new_directory(args.directory)
-    evidence_path = root / "machine-b-evidence.json"
-    evidence = {
-        "status": "failed", "role": "machine-b", "started_utc": utc_now(),
-        "machine_id": machine_id(), "hostname": platform.node(),
-        "platform": platform.platform(), "machine_a_ip": args.machine_a_ip,
-        "physical_two_machine": not args.development_same_host,
-    }
-    atomic_json(evidence_path, evidence)
+    config = load_demo_config(args.config)
+    root = prepare_directory(args, "machine-b")
+    files = expected_files(config)
+    for number in range(1, 14):
+        shared = root / f"peer{number}" / "shared"
+        actual = sorted(p.name for p in shared.iterdir())
+        expected = [files["small" if number == 1 else "large"].name] if number <= 2 else []
+        if actual != expected:
+            raise RuntimeError(f"unexpected files in {shared}; use a fresh demo directory")
+    local_ip = routed_ip(args.machine_a_ip, args.control_port)
+    print(f"Peer Mac IP: {local_ip}\nPeer folders: {root}/peer1 through peer13", flush=True)
+    if args.prepare_only:
+        print(f"Prepared. Show config with: cat {root / 'peer3/clientThreadConfig.cfg'}")
+        return
     if not args.skip_build:
         build()
-    local_ip = routed_ip(args.machine_a_ip, args.control_port)
-    if local_ip == args.machine_a_ip or ipaddress.ip_address(local_ip).is_loopback:
-        raise RuntimeError("Machine A and Machine B must use distinct non-loopback addresses")
-    evidence["local_ip"] = local_ip
-    connection = connect_with_retry(args.machine_a_ip, args.control_port, args.connect_timeout)
-    timeline = Timeline()
+    if not args.development_same_host and (local_ip == args.machine_a_ip or ipaddress.ip_address(local_ip).is_loopback):
+        raise RuntimeError("Use distinct non-loopback addresses on the two Macs")
+    evidence_path = root / "machine-b-evidence.json"
+    evidence = {
+        "status": "running", "role": "machine-b", "started_utc": utc_now(),
+        "machine_id": machine_id(), "hostname": platform.node(), "platform": platform.platform(),
+        "local_ip": local_ip, "machine_a_ip": args.machine_a_ip,
+        "physical_two_machine": not args.development_same_host,
+        "config": config,
+    }
+    atomic_json(evidence_path, evidence)
     processes: list[ManagedProcess] = []
     receivers: dict[int, tuple[ManagedProcess, Path, float]] = {}
-    try:
-        with connection:
-            connection.settimeout(args.control_timeout)
-            control = connection.makefile("rw", buffering=1)
-            send_json(control, {
-                "type": "HELLO", "machine_id": evidence["machine_id"],
-                "hostname": evidence["hostname"], "platform": evidence["platform"],
-                "ipv4": local_ip,
-                "development_same_host": args.development_same_host,
-            })
-            session = receive_json(control)
-            if (session.get("type") != "START" or
-                    (session.get("machine_id") == evidence["machine_id"] and
-                     not args.development_same_host)):
-                raise RuntimeError("invalid Machine A session")
-            timeline.begin(float(session.get("elapsed_at_start", 0.0)))
-            files = {key: DemoFile(**value) for key, value in session["files"].items()}
-            evidence["session"] = session
-            atomic_json(evidence_path, evidence)
-
-            def start_peer(number: int, delay_ms: int) -> None:
-                peer_root = write_peer_config(
-                    root / f"peer{number}", args.machine_a_ip, int(session["tracker_port"]),
-                    int(session["peer_base"]) + number - 3,
-                    int(session["update_interval"]), delay_ms,
-                )
-                peer = ManagedProcess(
-                    f"Peer{number}",
-                    [str(REPO / "peer" / "peer"), "--config-dir", str(peer_root)],
-                    root / f"peer{number}.log", timeline,
-                )
-                processes.append(peer)
-                wait_port("127.0.0.1", int(session["peer_base"]) + number - 3)
-                peer.send(
-                    "REQ LIST",
-                    f"GET {files['small'].name}.track",
-                    f"GET {files['large'].name}.track",
-                )
-                large_started = peer.wait_for(
-                    "download started:", files["large"].name, timeout=15
-                )
-                receivers[number] = (peer, peer_root, large_started)
-
-            timeline.sleep_until(float(session["wave1_at"]))
-            print(f"[{timeline.stamp()}] Starting Peers 3-8", flush=True)
-            for number in range(3, 9):
-                start_peer(number, 0)
-
-            timeline.sleep_until(float(session["wave2_at"]))
-            wave1_verified = {}
-            for number in range(3, 9):
-                peer, peer_root, _ = receivers[number]
-                peer.wait_for("download complete:", files["large"].name, timeout=5)
-                wave1_verified[f"peer{number}"] = verify_receiver_files(peer_root, files)
-            print(f"[{timeline.stamp()}] Starting Peers 9-13", flush=True)
-            for number in range(9, 14):
-                start_peer(number, int(session["wave2_delay_ms"]))
-            send_json(control, {"type": "STOP_SEEDS"})
-            stopped = receive_json(control)
-            if stopped.get("type") != "SEEDS_STOPPED":
-                raise RuntimeError("Machine A did not confirm seed termination")
-
-            wave2_verified = {}
-            durations = {}
-            deadline = float(session["minimum_large_seconds"]) + 120.0
-            for number in range(9, 14):
-                peer, peer_root, large_started = receivers[number]
-                completed_at = peer.wait_for(
-                    "download complete:", files["large"].name, timeout=deadline
-                )
-                duration = completed_at - large_started
-                if duration < float(session["minimum_large_seconds"]):
-                    raise RuntimeError(
-                        f"Peer{number} large download was only {duration:.2f}s; "
-                        f"minimum is {session['minimum_large_seconds']}s"
-                    )
-                durations[f"peer{number}"] = duration
-                wave2_verified[f"peer{number}"] = verify_receiver_files(peer_root, files)
-            evidence.update(
-                status="awaiting-machine-a-ack",
-                wave1_verified=wave1_verified, wave2_verified=wave2_verified,
-                large_download_seconds=durations,
-                seed_stop_confirmation=stopped,
-            )
-            atomic_json(evidence_path, evidence)
-            send_json(control, {
-                "type": "COMPLETE", "status": "passed",
-                "machine_b_evidence": str(evidence_path),
-                "minimum_large_seconds": min(durations.values()),
-            })
-            acknowledgement = receive_json(control)
-            if acknowledgement.get("status") != "passed":
-                raise RuntimeError("Machine A did not accept the completed demonstration")
-            evidence.update(status="passed", completed_utc=utc_now())
-            atomic_json(evidence_path, evidence)
-    except Exception as error:
-        evidence["status"] = "failed"
-        evidence["error"] = str(error)
-        evidence["completed_utc"] = utc_now()
-        atomic_json(evidence_path, evidence)
+    seeds: list[ManagedProcess] = []
+    timeline = Timeline()
+    with FailureEvidence(evidence_path, evidence):
         try:
-            if connection.fileno() >= 0:
-                control = connection.makefile("w", buffering=1)
-                send_json(control, {"type": "ABORT", "error": str(error)})
-        except Exception:
-            pass
-        raise
-    finally:
-        stop_all(processes)
-    print(f"Final demo passed on Machine B. Evidence: {evidence_path}")
+            connection = connect_with_retry(args.machine_a_ip, args.control_port, args.connect_timeout)
+            with connection, connection.makefile("rw", buffering=1) as control:
+                connection.settimeout(args.control_timeout)
+                try:
+                    send_json(control, {"type": "HELLO", "machine_id": evidence["machine_id"],
+                                        "hostname": evidence["hostname"], "ipv4": local_ip,
+                                        "development_same_host": args.development_same_host, "config": config})
+                    session = receive_json(control)
+                    if session.get("type") != "START" or session.get("config") != config:
+                        raise RuntimeError("Invalid or mismatched tracker session")
+                    timeline.begin()
+
+                    def launch(number: int) -> ManagedProcess:
+                        peer_root = root / f"peer{number}"
+                        peer = ManagedProcess(f"Peer{number}",
+                                              [str(REPO / "peer/peer"), "--config-dir", str(peer_root)],
+                                              root / f"peer{number}.log", timeline)
+                        processes.append(peer)
+                        return peer
+
+                    # Spawn both seeds before waiting for either listener.
+                    for number in (1, 2):
+                        seeds.append(launch(number))
+                    for number, seed in enumerate(seeds, 1):
+                        listen_port = config["seed_peer_base"] + number - 1
+                        wait_port("127.0.0.1", listen_port)
+                        key = "small" if number == 1 else "large"
+                        item = files[key]
+                        seed.send(f"createtracker {item.name} {item.size} {key}_demo {item.md5} {local_ip} {listen_port}")
+                    for seed in seeds:
+                        seed.wait_for("<createtracker succ>")
+                    send_json(control, {"type": "SEEDED"})
+                    if receive_json(control).get("type") != "TRACKERS_VERIFIED":
+                        raise RuntimeError("Tracker did not verify its two metadata files")
+
+                    def start_wave(numbers: range) -> None:
+                        # Spawn the whole wave first; startup checks do not serialize launches.
+                        launched = [(number, launch(number)) for number in numbers]
+                        for number, peer in launched:
+                            peer_root = root / f"peer{number}"
+                            wait_port("127.0.0.1", config["machine_b_peer_base"] + number - 3)
+                            peer.send("REQ LIST", f"GET {files['small'].name}.track", f"GET {files['large'].name}.track")
+                        for number, peer in launched:
+                            started = peer.wait_for("download started:", files["large"].name, timeout=15)
+                            receivers[number] = (peer, root / f"peer{number}", started)
+
+                    timeline.sleep_until(config["wave1_at_seconds"])
+                    wave1_at = timeline.elapsed()
+                    start_wave(range(3, 9))
+                    # Check the first wave before the second-wave deadline. Do not
+                    # silently postpone the T+90 launch to wait for missing files.
+                    wave1_verified = {}
+                    for number in range(3, 9):
+                        peer, peer_root, _ = receivers[number]
+                        available = config["wave2_at_seconds"] - (timeline.elapsed() or 0)
+                        peer.wait_for("download complete:", files["large"].name, timeout=max(0.01, available))
+                        peer.wait_for("<updatetracker", files["large"].name, "succ>", timeout=5)
+                        wave1_verified[f"peer{number}"] = verify_receiver_files(peer_root, files)
+                    if (timeline.elapsed() or 0) > config["wave2_at_seconds"]:
+                        raise RuntimeError("First wave missed the second-wave deadline; do not claim a timing pass")
+                    timeline.sleep_until(config["wave2_at_seconds"])
+                    wave2_at = timeline.elapsed()
+                    start_wave(range(9, 14))
+                    # Every late peer has started its large transfer before seeds stop.
+                    for number, seed in enumerate(seeds, 1):
+                        seed.stop()
+                        if seed.process.returncode != 0:
+                            raise RuntimeError(f"Peer{number} did not terminate cleanly")
+                        print(f"Peer{number} terminated", flush=True)
+                    stopped_at = timeline.elapsed()
+                    durations, wave2_verified, sources = {}, {}, {}
+                    for number in range(9, 14):
+                        peer, peer_root, started = receivers[number]
+                        completed = peer.wait_for("download complete:", files["large"].name,
+                                                  timeout=config["minimum_large_seconds"] + 120)
+                        # A complete file is printed before run_download sends its
+                        # final tracker update. Keep the tracker alive until every
+                        # late peer has received that acknowledgement.
+                        peer.wait_for("<updatetracker", files["large"].name, "succ>", timeout=15)
+                        duration = completed - started
+                        if duration < config["minimum_large_seconds"]:
+                            raise RuntimeError(f"Peer{number} large download took only {duration:.2f}s")
+                        durations[f"peer{number}"] = duration
+                        wave2_verified[f"peer{number}"] = verify_receiver_files(peer_root, files)
+                        # Require actual segment evidence from a surviving peer after
+                        # both seeds exited, rather than merely checking final hashes.
+                        seed_ports = {str(config["seed_peer_base"]), str(config["seed_peer_base"] + 1)}
+                        with peer.condition:
+                            rows = [(seen, line) for seen, line in peer.lines if "download segment:" in line]
+                        after_stop = [line for seen, line in rows if seen - timeline.start >= stopped_at and
+                                      line.split()[-1] not in seed_ports]
+                        if not after_stop:
+                            raise RuntimeError(f"Peer{number} has no surviving-peer segment evidence after seed shutdown")
+                        sources[f"peer{number}"] = sorted({line.split()[-1] for line in after_stop})
+                    evidence.update(status="awaiting-machine-a-ack", wave1_verified=wave1_verified,
+                                    wave2_verified=wave2_verified, large_download_seconds=durations,
+                                    sources_after_seed_stop=sources, wave1_started_at_seconds=wave1_at,
+                                    wave2_started_at_seconds=wave2_at, seeds_stopped_at_seconds=stopped_at)
+                    atomic_json(evidence_path, evidence)
+                    send_json(control, {"type": "COMPLETE", "status": "passed",
+                                        "minimum_large_seconds": min(durations.values()),
+                                        "seeds_stopped_at_seconds": stopped_at})
+                    if receive_json(control).get("status") != "passed":
+                        raise RuntimeError("Tracker did not acknowledge completion")
+                    evidence.update(status="passed", completed_utc=utc_now())
+                    atomic_json(evidence_path, evidence)
+                except BaseException as error:
+                    try:
+                        send_json(control, {"type": "ABORT", "error": str(error)})
+                    except OSError:
+                        pass
+                    raise
+        finally:
+            stop_all(processes)
+    print(f"Demo passed. All 11 receivers have both files. Evidence: {evidence_path}")
+    print(f"Original large MD5: {file_md5(root / 'peer2/shared' / files['large'].name)}")
+    print(f"Peer13 large MD5:   {file_md5(root / 'peer13/shared' / files['large'].name)}")
 
 
 def parser(config: dict) -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     commands = result.add_subparsers(dest="role", required=True)
-    machine_a = commands.add_parser("machine-a", help="tracker plus Peer1/Peer2")
+    machine_a = commands.add_parser("machine-a", help="tracker only")
     machine_a.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     machine_a.add_argument("--host-ip", type=ipv4, required=True)
     machine_a.add_argument("--directory", type=Path, required=True)
     machine_a.add_argument("--control-port", type=port, default=config["control_port"])
     machine_a.add_argument("--tracker-port", type=port, default=config["tracker_port"])
-    machine_a.add_argument("--peer-base", type=port, default=config["machine_a_peer_base"])
+    machine_a.add_argument("--peer-base", type=port, default=config["seed_peer_base"])
     machine_a.add_argument("--machine-b-peer-base", type=port,
                            default=config["machine_b_peer_base"])
     machine_a.add_argument("--update-interval", type=int,
@@ -650,11 +712,12 @@ def parser(config: dict) -> argparse.ArgumentParser:
     machine_a.add_argument("--control-timeout", type=float,
                            default=config["control_timeout_seconds"])
     machine_a.add_argument("--skip-build", action="store_true")
+    machine_a.add_argument("--prepare-only", action="store_true")
     machine_a.add_argument("--development-same-host", action="store_true",
                            help="local orchestration test only; never physical evidence")
     machine_a.set_defaults(run=run_machine_a)
 
-    machine_b = commands.add_parser("machine-b", help="Peer3-Peer13")
+    machine_b = commands.add_parser("machine-b", help="all thirteen peers")
     machine_b.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     machine_b.add_argument("--machine-a-ip", type=ipv4, required=True)
     machine_b.add_argument("--directory", type=Path, required=True)
@@ -664,6 +727,7 @@ def parser(config: dict) -> argparse.ArgumentParser:
     machine_b.add_argument("--control-timeout", type=float,
                            default=config["control_timeout_seconds"])
     machine_b.add_argument("--skip-build", action="store_true")
+    machine_b.add_argument("--prepare-only", action="store_true")
     machine_b.add_argument("--development-same-host", action="store_true",
                            help="local orchestration test only; never physical evidence")
     machine_b.set_defaults(run=run_machine_b)
@@ -686,6 +750,21 @@ def main() -> None:
             raise SystemExit("wave2 delay must be 0..60000 milliseconds")
         if args.minimum_large_seconds < 0:
             raise SystemExit("minimum large-file duration cannot be negative")
+    address = args.host_ip if args.role == "machine-a" else args.machine_a_ip
+    if ipaddress.ip_address(address).is_loopback and not args.development_same_host:
+        raise SystemExit("use the tracker Mac's LAN IPv4, not loopback")
+    if args.role == "machine-a":
+        overrides = {"control_port": args.control_port, "tracker_port": args.tracker_port,
+                     "seed_peer_base": args.peer_base, "machine_b_peer_base": args.machine_b_peer_base,
+                     "update_interval_seconds": args.update_interval, "small_file_name": args.small_name,
+                     "large_file_name": args.large_name, "small_file_bytes": args.small_bytes,
+                     "large_file_bytes": args.large_bytes, "wave1_at_seconds": args.wave1_at,
+                     "wave2_at_seconds": args.wave2_at, "minimum_large_seconds": args.minimum_large_seconds,
+                     "wave2_chunk_delay_ms": args.wave2_delay_ms}
+        if any(config[key] != value for key, value in overrides.items()):
+            raise SystemExit("put changed ports/timings/file sizes in a shared JSON and pass --config on both Macs")
+    elif args.control_port != config["control_port"]:
+        raise SystemExit("set control_port in the shared JSON on both Macs")
     args.run(args)
 
 

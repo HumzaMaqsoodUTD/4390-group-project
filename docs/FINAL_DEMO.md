@@ -1,136 +1,174 @@
-# Five-minute two-Mac final demo
+# Final demo on two MacBooks
 
-`tools/final_demo.py` implements the final checklist as one synchronized run across
-two physical Macs. Machine A runs the tracker and Peer1/Peer2. Machine B runs
-Peer3-Peer13. The checked-in values are in `tools/final_demo_config.json`; the
-runner writes the assignment-defined config files for every process before it
-starts anything.
+Machine A = your partner's Mac, **tracker only**.
+Machine B = Humza's Mac, **all thirteen peers**.
+Use identical copies of the source package and `tools/final_demo_config.json`.
+Apple Silicon and Intel Macs compile the same source locally. No Python packages
+or Homebrew dependencies are needed; use Python 3.9+, make, and Apple's compiler.
 
-The default run does the following:
+## What to give your partner
 
-- At T+0, starts an empty tracker plus Peer1 and Peer2, creates a 4 KiB small
-  fixture and a 1 MiB large fixture, then exercises `createtracker`,
-  `updatetracker`, and `REQ LIST` through the real peer CLI.
-- At T+30, starts Peer3-Peer8. Each runs LIST followed by GET for both files.
-- At T+90, verifies all first-wave copies, starts Peer9-Peer13, and terminates
-  Peer1 and Peer2 with visible confirmation.
-- The second wave downloads the large file for at least 80 seconds. Its peers
-  obtain data from the first wave after the original seeds stop, demonstrating
-  partial/full peer sharing rather than a tracker-only copy.
-- It checks the byte size and MD5 of both files in all eleven receiving peers.
-  Only a fully successful run marks both evidence manifests `passed`.
+AirDrop `CS4390_Demo_Source.zip`, unzip it, and open Terminal inside the resulting
+`CS4390_Demo` folder. Tell him to follow `docs/PARTNER_MAC.md`. This package
+includes the current local changes, source, Makefiles, scripts, and tests.
+It is a demo package, not the Canvas submission: the final report PDF and the
+folder named after the group members must still be assembled separately.
 
-## Network preparation
+## Build before class: both people
 
-Use the normal LAN when both Macs are on the same network; Hamachi is unnecessary.
-If the LAN isolates clients, or the Macs are on different networks, join both Macs
-to the same Hamachi network and use Machine A's Hamachi IPv4 address everywhere
-below. Do not mix a LAN address on one command with a Hamachi address on the other.
-
-On each Mac, clone or pull the same commit and run:
+From the source folder:
 
 ```sh
-xcode-select --install  # only if make/clang are not already installed
 make clean
 make
+python3 tools/test_final_demo.py
 make test
 ```
 
-Find the reachable address on Machine A. Wi-Fi is usually:
+If make/clang are missing, run `xcode-select --install` first. Confirm
+`python3 --version` is at least 3.9. The optional live local rehearsal is:
+
+```sh
+python3 tools/test_final_demo.py --network
+```
+
+For the full 30/90-second schedule and 80-second downloads on one Mac:
+
+```sh
+python3 tools/test_final_demo.py --full-timing
+```
+
+These local tests use real processes but explicitly mark their evidence as
+non-physical. Rehearse once using the two actual MacBooks as described below.
+
+## Connect the Macs
+
+Use the same Wi-Fi or phone hotspot. Campus Wi-Fi may isolate clients.
+On your partner's tracker Mac:
 
 ```sh
 ipconfig getifaddr en0
 ```
 
-Verify both directions before the timed run. From B, replace `A_IP`:
+If empty, use `networksetup -listallhardwareports` to find the Wi-Fi interface
+and substitute it for en0. Both people replace `TRACKER_IP` below with the same
+numeric address printed on the tracker Mac. Do not use 127.0.0.1 for class.
+
+Allow incoming connections when macOS prompts. The tracker Mac uses incoming
+TCP 38999 (script synchronization) and 39000 (tracker). All peer listeners
+39101–39102 and 39203–39213 run locally on Humza's Mac.
+
+## Prepare before your turn
+
+Partner / Machine A:
 
 ```sh
-ping A_IP
+python3 tools/final_demo.py machine-a --host-ip TRACKER_IP --directory /tmp/cs4390-demo-a --prepare-only --skip-build
+ls -la /tmp/cs4390-demo-a/tracker/torrents
+cat /tmp/cs4390-demo-a/tracker/sconfig
 ```
 
-Allow inbound TCP in the macOS firewall when prompted. Machine A listens on
-38999, 39000, 39101, and 39102. Machine B listens on 39203 through 39213. A
-campus guest network may block device-to-device traffic even when ping works;
-use a permitted LAN, phone hotspot, or Hamachi fallback if the TCP connection
-cannot be established.
-
-## Rehearsal commands
-
-Use a new output path for every attempt because the runner deliberately refuses
-to reuse an evidence directory.
-
-On Machine A, from the repository root:
+Humza / Machine B:
 
 ```sh
-python3 tools/final_demo.py machine-a \
-  --host-ip A_IP \
-  --directory /tmp/cs4390-final-a
+python3 tools/final_demo.py machine-b --machine-a-ip TRACKER_IP --directory /tmp/cs4390-demo-b --prepare-only --skip-build
+ls -l /tmp/cs4390-demo-b/peer1/shared /tmp/cs4390-demo-b/peer2/shared
+cat /tmp/cs4390-demo-b/peer3/clientThreadConfig.cfg
+cat /tmp/cs4390-demo-b/peer3/serverThreadConfig.cfg
 ```
 
-Leave it waiting. On Machine B:
+Each script prints its Mac's address. Preparation starts no processes and
+creates an empty tracker folder. Peer1 has only the small file, Peer2 only the
+large file, and Peers3–13 have empty shared folders. Open a second terminal on
+Humza's Mac for the final folder and checksum commands.
+
+## During your turn
+
+Partner starts the tracker first:
 
 ```sh
-python3 tools/final_demo.py machine-b \
-  --machine-a-ip A_IP \
-  --directory /tmp/cs4390-final-b
+python3 tools/final_demo.py machine-a --host-ip TRACKER_IP --directory /tmp/cs4390-demo-a --skip-build
 ```
 
-The complete default choreography lasts about 170-180 seconds, leaving time in
-the five-minute slot to show the two evidence JSON files and hashes. Keep both
-terminals large enough that the peer identity, command, source address, byte
-range, and completion lines are visible.
-
-## What to show the grader
-
-1. Both physical Macs and the reachable `A_IP` address.
-2. Machine A's empty tracker directory at startup and Peer1/Peer2 create/update
-   success lines.
-3. Peer3-Peer8 starting at T+30 and Peer9-Peer13 at T+90, each issuing LIST and
-   both GET commands.
-4. The `Peer1 terminated` and `Peer2 terminated` lines after the second wave
-   starts, while those downloads continue from other peers.
-5. Matching hashes on one seed and one completed receiver. macOS ships `md5`:
+Wait for `Waiting on control port`. Humza can check connectivity before starting:
 
 ```sh
-md5 -q /tmp/cs4390-final-a/peer2/shared/large-demo.bin
-md5 -q /tmp/cs4390-final-b/peer13/shared/large-demo.bin
+nc -vz TRACKER_IP 39000
 ```
 
-6. `"status": "passed"`, distinct machine IDs/IPs, all receiver hashes, the
-   seed-stop timestamp, and 80-second-or-longer durations in:
+Humza then starts all the peers with one command:
 
-```text
-/tmp/cs4390-final-a/machine-a-evidence.json
-/tmp/cs4390-final-b/machine-b-evidence.json
+```sh
+python3 tools/final_demo.py machine-b --machine-a-ip TRACKER_IP --directory /tmp/cs4390-demo-b --skip-build
 ```
 
-Take screenshots that include the computer identity or hostname, reachable IP,
-ports, commands, success replies, and both hash outputs. The manifests support
-that evidence; they do not replace showing two physical machines.
+The synchronized clock begins; both original peers spawn together and register
+files. The tracker Mac shows the two `.track` filenames. On a second terminal
+there, show `ls -l /tmp/cs4390-demo-a/tracker/torrents` if requested.
 
-## Manual four-command check
+Peers3–8 spawn at T+30 and run LIST, then GET for each file. Peers9–13 spawn
+at T+90 and follow the same flow. After their large transfers start, the
+original seeds stop and print `Peer1 terminated` / `Peer2 terminated`.
+The console shows each received range and actual source IP/port. Complete
+protocol replies and diagnostics are retained in each process's log file.
 
-The final runner sends the required commands through the same interactive CLI
-and logs each one as `COMMAND ...`. Before the timed presentation, also rehearse
-typing these forms into a peer so the group can respond if the grader supplies a
-manual command:
+**Pacing:** Peers3–8 run at full speed and provide verified replacement copies
+before T+90. Peers9–13 use the configured 2,560 ms pause between actual 1,024-byte
+chunk requests per worker, making the 256 KiB large-file transfer take at least
+80 seconds. This is explicit demo bandwidth simulation. The runner measures
+it and rejects a duration below the minimum. It does not fabricate a completion
+or merely delay a success message after an already-complete download.
+Expected total runtime is approximately 175 seconds, depending on disk/network
+speed. The first wave must finish before the second-wave deadline; a missed
+deadline fails the run rather than silently moving the second wave.
 
-```text
-createtracker filename filesize description md5 ip-address port-number
-updatetracker filename 0 filesize ip-address port-number
-REQ LIST
-GET filename.track
+The existing partial uploads and crash recovery are retained. This schedule's
+seed handoff relies on the first wave's verified full files, rather than
+assuming an arbitrary unfinished swarm possesses all bytes when seeds stop.
+
+## Show the result on Humza's second terminal
+
+```sh
+for i in {3..13}; do echo "Peer$i"; ls -lh "/tmp/cs4390-demo-b/peer$i/shared/"; done
+md5 /tmp/cs4390-demo-b/peer2/shared/large-demo.bin
+md5 /tmp/cs4390-demo-b/peer13/shared/large-demo.bin
+python3 tools/verify_final_demo.py --directory /tmp/cs4390-demo-b
 ```
 
-Expected success markers are `<createtracker succ>`,
-`<updatetracker filename succ>`, a bounded `<REP LIST ...>` reply, and a verified
-`<REP GET END ...>` followed by automatic download. The older focused
-`tools/two_machine_demo.py` launcher is useful for this shorter four-command
-rehearsal without the thirteen-peer timeline.
+The two MD5 strings must match. The launcher validates both files' sizes and
+MD5s in all eleven receivers, cache cleanup, measured late-wave transfer time,
+clean seed termination, and actual surviving-peer segment sources after both
+seeds exit. Each Mac saves an evidence JSON; only a successful run is passed.
 
-## Development-only validation
+## Repeat without stale data
 
-On Linux/WSL with root access, `tools/validate_final_demo_linux.sh` creates two
-isolated network namespaces and runs a shortened version of the same workflow.
-This catches orchestration and routing regressions but writes
-`physical_two_machine: false`; it must never be submitted as the physical proof.
+Always choose new paths for another run, e.g. `/tmp/cs4390-rehearsal2-a` and
+`/tmp/cs4390-rehearsal2-b`, in both preparation and start commands. Save the
+`/tmp/cs4390-demo-a` and `/tmp/cs4390-demo-b` paths for class if unused.
+The runner refuses directories containing an earlier evidence manifest.
+Stop both scripts with Ctrl-C if interrupted, then prepare fresh directories.
+If the campus connection fails, use a shared phone hotspot and get the new IP.
+
+## Short design answers
+
+- The tracker stores metadata/availability; peers transfer file bytes.
+- One tracker TCP command is handled per connection by a worker thread.
+- Eight download workers request disjoint chunks of at most 1,024 bytes,
+  prefer the newest eligible timestamp, and refresh/fall back on failures.
+- Tracker content is MD5-verified before caching. Whole-file MD5 is checked
+  before publication. Journals preserve durable ranges for automatic recovery.
+- Partial uploads require durable, journal-covered bytes. Local checkpoint
+  checksums do not replace final whole-file MD5 verification.
+
+## Verified on December 9, 2026
+
+The native Mac build and complete `make test` suite passed, including tracker
+network/storage tests, real tracker/peer integration, download fallbacks, and
+crash recovery. The source ZIP was extracted to a fresh directory, built, and
+passed the preparation/output checks. A real local 13-peer run using the full
+30/90-second schedule passed: all eleven receivers had matching files, both
+seeds exited cleanly, and each late peer had segment-source evidence from a
+survivor after seed shutdown. The five measured large transfers took
+82.09–82.12 seconds. This was one Mac using loopback, explicitly marked as
+non-physical evidence. Rehearse with your partner to verify the actual Wi-Fi
+connection between your two MacBooks.

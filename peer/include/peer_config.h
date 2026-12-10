@@ -10,6 +10,7 @@ typedef struct {
     uint16_t tracker_port;
     unsigned update_interval;
     unsigned download_delay_ms;
+    unsigned upload_workers;
     uint16_t listen_port;
     char shared_dir[PATH_MAX];
     char cache_dir[PATH_MAX];

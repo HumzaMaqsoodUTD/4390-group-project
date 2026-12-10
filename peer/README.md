@@ -81,3 +81,5 @@ The automated suite includes a two-network-namespace rehearsal, but it is not ph
 captures the four CLI commands, verifies both a binary and empty file, and rejects
 same-host evidence. A second accessible physical computer is still required.
 
+
+For the final demo, optional `uploadConfig.cfg` contains the upload worker limit (1–1024; default 32). The final launcher sets it from `upload_worker_limit` in its JSON to handle concurrent 13-peer requests. See [the final demo guide](../docs/FINAL_DEMO.md) for the tracker-only / all-peers MacBook layout.

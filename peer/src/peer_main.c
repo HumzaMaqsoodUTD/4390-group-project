@@ -468,6 +468,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s [--config-dir DIRECTORY]\n", argv[0]);
         return 2;
     }
+    setvbuf(stdout, NULL, _IOLBF, 0);
     memset(&action, 0, sizeof(action));
     action.sa_handler = handle_signal;
     sigemptyset(&action.sa_mask);
@@ -480,7 +481,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (upload_server_start(&upload_server, config.listen_port,
-                            config.shared_dir, error, sizeof(error)) != 0) {
+                            config.shared_dir, config.upload_workers, error, sizeof(error)) != 0) {
         fprintf(stderr, "upload listener error: %s\n", error);
         return 1;
     }

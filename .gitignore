@@ -21,3 +21,7 @@ tracker/libtracker.a
 peer/tests/download_state_test
 *.part
 *.state
+
+/demo/dist/
+
+/demo/validation/

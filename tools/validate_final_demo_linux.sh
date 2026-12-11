@@ -25,6 +25,16 @@ trap cleanup EXIT INT TERM
 [[ $(id -u) -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 cd "$ROOT"
 make -j2
+python3 - "$OUTPUT/config.json" <<'CONFIG'
+import json
+from pathlib import Path
+import sys
+config = json.loads(Path("tools/final_demo_config.json").read_text())
+config.update(wave1_at_seconds=1, wave2_at_seconds=8, minimum_large_seconds=2,
+              small_file_bytes=1024, large_file_bytes=65536,
+              wave2_chunk_delay_ms=320, control_timeout_seconds=60)
+Path(sys.argv[1]).write_text(json.dumps(config))
+CONFIG
 ip netns add "$NS_A"
 ip netns add "$NS_B"
 ip link add "$VETH_A" type veth peer name "$VETH_B"
@@ -39,9 +49,7 @@ ip -n "$NS_B" link set "$VETH_B" up
 
 ip netns exec "$NS_A" python3 tools/final_demo.py machine-a \
     --host-ip 10.247.0.1 --directory "$OUTPUT/a" --skip-build \
-    --development-same-host --wave1-at 1 --wave2-at 6 \
-    --minimum-large-seconds 2 --small-bytes 1024 --large-bytes 65536 \
-    --wave2-delay-ms 270 --control-timeout 60 >"$OUTPUT/a-console.log" 2>&1 &
+    --development-same-host --config "$OUTPUT/config.json" --control-timeout 60 >"$OUTPUT/a-console.log" 2>&1 &
 A_PID=$!
 
 for _ in $(seq 1 100); do
@@ -52,7 +60,7 @@ done
 
 ip netns exec "$NS_B" python3 tools/final_demo.py machine-b \
     --machine-a-ip 10.247.0.1 --directory "$OUTPUT/b" --skip-build \
-    --development-same-host --connect-timeout 20 --control-timeout 60 \
+    --development-same-host --config "$OUTPUT/config.json" --connect-timeout 20 --control-timeout 60 \
     >"$OUTPUT/b-console.log" 2>&1
 wait "$A_PID"
 A_PID=''

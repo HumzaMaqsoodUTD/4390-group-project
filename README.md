@@ -41,3 +41,5 @@ to other peers, and empty files are supported. See
 and [docs/FINAL_DEMO.md](docs/FINAL_DEMO.md) for the synchronized two-Mac,
 thirteen-peer final demonstration.
 
+
+For the final 13-peer, two-MacBook demo, follow [docs/FINAL_DEMO.md](docs/FINAL_DEMO.md). Machine A runs only the tracker; Machine B runs all peers.

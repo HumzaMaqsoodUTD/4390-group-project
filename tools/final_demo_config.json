@@ -1,17 +1,18 @@
 {
   "control_port": 38999,
   "tracker_port": 39000,
-  "machine_a_peer_base": 39101,
+  "seed_peer_base": 39101,
   "machine_b_peer_base": 39203,
   "update_interval_seconds": 900,
   "small_file_name": "small-demo.bin",
   "large_file_name": "large-demo.bin",
   "small_file_bytes": 4096,
-  "large_file_bytes": 1048576,
+  "large_file_bytes": 262144,
   "wave1_at_seconds": 30,
   "wave2_at_seconds": 90,
   "minimum_large_seconds": 80,
-  "wave2_chunk_delay_ms": 640,
+  "wave2_chunk_delay_ms": 2560,
   "connect_timeout_seconds": 180,
-  "control_timeout_seconds": 300
+  "control_timeout_seconds": 300,
+  "upload_worker_limit": 128
 }

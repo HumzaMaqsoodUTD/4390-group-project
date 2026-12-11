@@ -72,6 +72,7 @@ int peer_config_load(peer_config_t *config, const char *config_dir,
     unsigned long delay;
 
     memset(config, 0, sizeof(*config));
+    config->upload_workers = 32;
     if (join_path(client_path, sizeof(client_path), config_dir,
                   "clientThreadConfig.cfg") != 0 ||
         join_path(server_path, sizeof(server_path), config_dir,
@@ -137,6 +138,25 @@ int peer_config_load(peer_config_t *config, const char *config_dir,
         }
     }
 
+    {
+        char path[PATH_MAX], lines[1][PATH_MAX];
+        FILE *probe;
+        unsigned long limit;
+        if (join_path(path, sizeof(path), config_dir, "uploadConfig.cfg") != 0) return -1;
+        probe = fopen(path, "r");
+        if (probe != NULL) {
+            fclose(probe);
+            if (read_lines(path, lines, 1, error, error_size) != 0) return -1;
+            errno = 0;
+            limit = strtoul(lines[0], &end, 10);
+            if (errno || end == lines[0] || *end || limit < 1 || limit > 1024) {
+                snprintf(error, error_size, "upload worker limit must be 1..1024"); return -1;
+            }
+            config->upload_workers = (unsigned)limit;
+        } else if (errno != ENOENT) {
+            snprintf(error, error_size, "cannot open upload configuration"); return -1;
+        }
+    }
     if (server[1][0] == '/') {
         if (strlen(server[1]) >= sizeof(config->shared_dir)) {
             snprintf(error, error_size, "shared directory path is too long");

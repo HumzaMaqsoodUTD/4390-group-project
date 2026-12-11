@@ -503,6 +503,7 @@ static void *download_worker(void *opaque) {
         size_t i;
         size_t attempt;
         int downloaded = 0;
+        const download_peer_t *source = NULL;
         unsigned char data[PEER_MAX_CHUNK];
         char detail[256] = "no eligible peers";
         char message[512];
@@ -569,6 +570,7 @@ static void *download_worker(void *opaque) {
             if (receive_chunk(peer, metadata->filename, start, end, data,
                               detail, sizeof(detail)) == 0) {
                 downloaded = 1;
+                source = peer;
                 break;
             }
         }
@@ -601,6 +603,11 @@ static void *download_worker(void *opaque) {
             context->failure = DOWNLOAD_FATAL;
             snprintf(context->error, sizeof(context->error),
                      "segment completion callback failed");
+        }
+        if (context->failure != DOWNLOAD_FATAL) {
+            printf("download segment: %" PRIu64 " %" PRIu64 " %s %s %u\n",
+                   start, end, metadata->filename, source->host, (unsigned)source->port);
+            fflush(stdout);
         }
         pthread_mutex_unlock(&context->mutex);
         if (context->delay_ms != 0) {

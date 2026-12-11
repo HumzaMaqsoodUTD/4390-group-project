@@ -1,0 +1,17 @@
+macOS localhost TCP demo. Client transcript, with shell prompts added for readability.
+
+$ printf '<createtracker sample.bin 5 demo 5d41402abc4b2a76b9719d911017c592 127.0.0.1 39001>\n' | nc 127.0.0.1 39000
+<createtracker succ>
+$ printf '<REQ LIST>\n' | nc 127.0.0.1 39000
+<REP LIST 1>
+<1 sample.bin 5 5d41402abc4b2a76b9719d911017c592>
+<REP LIST END>
+$ printf '<GET sample.bin.track>\n' | nc 127.0.0.1 39000
+<REP GET BEGIN>
+Filename: sample.bin
+Filesize: 5
+Description: demo
+MD5: 5d41402abc4b2a76b9719d911017c592
+#list of peers follows next
+127.0.0.1:39001:0:5:1794452319
+<REP GET END ea43eeda424ecd58d623770e089111db>

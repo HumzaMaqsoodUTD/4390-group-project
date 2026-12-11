@@ -8,8 +8,8 @@ It does not create hardware, cloud resources, credentials, or firewall rules.
 Both Linux and macOS build natively:
 
 ```sh
-git checkout main
-git pull --ff-only
+git switch main
+git pull --ff-only origin main
 make
 ```
 

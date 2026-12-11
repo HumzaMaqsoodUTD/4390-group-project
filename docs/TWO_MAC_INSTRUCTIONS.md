@@ -27,6 +27,8 @@ Open Terminal and run:
 
 ```sh
 cd ~/Documents/GitHub/4390-group-project
+git switch main
+git pull --ff-only origin main
 make
 ```
 

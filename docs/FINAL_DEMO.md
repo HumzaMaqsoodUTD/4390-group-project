@@ -16,7 +16,14 @@ folder named after the group members must still be assembled separately.
 
 ## Build before class: both people
 
-From the source folder:
+If using a Git clone, update the final `main` branch first:
+
+```sh
+git switch main
+git pull --ff-only origin main
+```
+
+Then, from the source folder:
 
 ```sh
 make clean

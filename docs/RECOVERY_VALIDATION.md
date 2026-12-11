@@ -61,6 +61,6 @@ The launcher produces host identities, actual CLI logs, and matching source/
 destination hashes. A physical demo and native Linux runtime execution remain
 unverified; process-crash tests also do not establish hardware power-loss safety.
 
-## Final-demo branch update
+## Final main-branch update
 
-The final-demo branch now includes journal-backed partial uploads and contiguous segment advertisements. Its synchronized runner uses a tracker-only Mac and an all-peers Mac. The current procedure is [FINAL_DEMO.md](FINAL_DEMO.md); earlier sections describe the original recovery implementation and historical verification.
+The final `main` branch includes journal-backed partial uploads and contiguous segment advertisements. Its synchronized runner uses a tracker-only Mac and an all-peers Mac. The current procedure is [FINAL_DEMO.md](FINAL_DEMO.md); earlier sections describe the original recovery implementation and historical verification.

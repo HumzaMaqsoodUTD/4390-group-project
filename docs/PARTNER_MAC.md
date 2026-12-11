@@ -2,6 +2,7 @@
 
 Unzip Humza's `CS4390_Demo_Source.zip` and open Terminal inside `CS4390_Demo`.
 Connect both MacBooks to the same Wi-Fi or hotspot. No Python packages needed.
+The ZIP should be generated from the repository's final `main` branch.
 
 Before class:
 

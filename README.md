@@ -2,7 +2,7 @@
 
 This repository contains the threaded tracker server, persistent tracker command handlers, peer command-line interface, verified metadata cache, threaded upload listener, parallel downloader, and durable download recovery with periodic metadata refresh.
 
-The final implementation is maintained on the repository's default `main` branch. Use `git switch main` and `git pull --ff-only origin main` before building on either demo Mac.
+The final implementation is maintained on the repository's `main` branch. Use `git switch main` and `git pull --ff-only origin main` before building on either demo Mac.
 
 See [tracker/README.md](tracker/README.md) for the shared store, wire replies, and server configuration.
 
